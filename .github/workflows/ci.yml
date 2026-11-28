@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Unit tests
+        run: cargo test --workspace --locked
+      - name: Release build
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zarr-gateway-linux-x86_64
+          path: target/release/zarr-gateway
+
+  conformance:
+    needs: rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: zarr-gateway-linux-x86_64
+          path: bin
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: pip install -r tests/conformance/requirements.txt
+      - name: Conformance suite
+        run: |
+          chmod +x bin/zarr-gateway
+          ZG_BIN=$PWD/bin/zarr-gateway pytest tests/conformance -q
+      - name: Latency benchmark
+        run: |
+          python bench/make_bench_data.py /tmp/bench
+          bin/zarr-gateway serve /tmp/bench --bind 127.0.0.1:8321 --token bench &
+          sleep 2
+          ID=$(python -c "import base64;print(base64.urlsafe_b64encode(b'small.nc').decode().rstrip('='))")
+          python bench/replay.py "http://127.0.0.1:8321/z/bench/browser/$ID"

@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zarr-gateway</title>
+<style>
+  :root { color-scheme: light dark; --muted: #6b7280; --line: #d1d5db; --accent: #2563eb; }
+  body { font: 15px/1.45 system-ui, sans-serif; margin: 0; padding: 2rem; max-width: 72rem; }
+  h1 { font-size: 1.4rem; margin: 0 0 .25rem; }
+  p.sub { color: var(--muted); margin: 0 0 1.25rem; }
+  input[type=search] { width: 100%; max-width: 28rem; padding: .45rem .6rem; font: inherit;
+    border: 1px solid var(--line); border-radius: 6px; margin-bottom: 1rem; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: .45rem .5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 600; font-size: .85rem; color: var(--muted); }
+  td.path { font-family: ui-monospace, monospace; word-break: break-all; }
+  td.num { text-align: right; white-space: nowrap; }
+  button { font: inherit; font-size: .85rem; padding: .2rem .55rem; margin: 0 .25rem .25rem 0;
+    border: 1px solid var(--line); border-radius: 5px; background: transparent; cursor: pointer; }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+  #status { color: var(--muted); }
+  code { font-family: ui-monospace, monospace; font-size: .9em; }
+</style>
+</head>
+<body>
+<h1>zarr-gateway</h1>
+<p class="sub" id="root"></p>
+<input type="search" id="filter" placeholder="Filter by path…" autofocus>
+<p id="status">Loading…</p>
+<table id="table" hidden>
+  <thead><tr><th>Path</th><th>Format</th><th class="num">Size</th><th>Zarr links</th></tr></thead>
+  <tbody></tbody>
+</table>
+<script>
+(() => {
+  const token = new URLSearchParams(location.search).get("token") || "-";
+  const base = location.origin;
+  const zarrUrl = (id, profile) => `${base}/z/${encodeURIComponent(token)}/${profile}/${id}`;
+  const fmtSize = (n) => {
+    const u = ["B", "kB", "MB", "GB", "TB"]; let i = 0;
+    while (n >= 1000 && i < u.length - 1) { n /= 1000; i++; }
+    return `${n.toFixed(i ? 1 : 0)} ${u[i]}`;
+  };
+  const copy = async (text, button) => {
+    try { await navigator.clipboard.writeText(text); } catch { prompt("Copy:", text); return; }
+    const old = button.textContent; button.textContent = "Copied"; setTimeout(() => button.textContent = old, 1200);
+  };
+  let rows = [];
+  const render = () => {
+    const q = document.getElementById("filter").value.toLowerCase();
+    const tbody = document.querySelector("#table tbody");
+    tbody.replaceChildren();
+    for (const d of rows) {
+      if (q && !d.path.toLowerCase().includes(q)) continue;
+      const tr = document.createElement("tr");
+      const td = (cls, text) => { const c = document.createElement("td"); if (cls) c.className = cls; c.textContent = text; tr.append(c); return c; };
+      td("path", d.path); td("", d.format); td("num", fmtSize(d.size));
+      const links = td("", "");
+      const mk = (label, text) => { const b = document.createElement("button"); b.textContent = label; b.onclick = () => copy(text, b); links.append(b); };
+      mk("Browser URL (gridlook)", zarrUrl(d.id, "browser"));
+      mk("Python URL", zarrUrl(d.id, "python"));
+      mk("xarray snippet", `import xarray as xr\nds = xr.open_zarr("${zarrUrl(d.id, "python")}", consolidated=True, zarr_format=2)`);
+      tbody.append(tr);
+    }
+  };
+  fetch(`${base}/api/datasets?token=${encodeURIComponent(token)}`)
+    .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+    .then((data) => {
+      rows = data.datasets;
+      document.getElementById("root").textContent =
+        `${rows.length} file(s) under ${data.root}` + (data.truncated ? " (list truncated)" : "");
+      document.getElementById("status").hidden = true;
+      document.getElementById("table").hidden = false;
+      render();
+    })
+    .catch((e) => { document.getElementById("status").textContent = `Could not list files: ${e.message}`; });
+  document.getElementById("filter").addEventListener("input", render);
+})();
+</script>
+</body>
+</html>

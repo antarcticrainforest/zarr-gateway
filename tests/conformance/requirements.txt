@@ -1,0 +1,10 @@
+numpy
+xarray
+netCDF4
+h5py
+zarr>=3
+fsspec
+aiohttp
+requests
+pytest
+eccodes

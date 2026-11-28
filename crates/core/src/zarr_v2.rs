@@ -1,0 +1,316 @@
+//! Zarr v2 rendering of a virtual dataset for a given client profile.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::str::FromStr;
+
+use serde_json::{Map, Value, json};
+
+use crate::codec::{Encoding, Filter};
+use crate::dtype::{ByteOrder, DType, Kind, byteswap_in_place};
+use crate::error::{Error, Result};
+use crate::model::{Array, Chunk, Dataset};
+
+/// zlib level used whenever the gateway has to (re-)compress a chunk.
+pub const TRANSCODE_ZLIB_LEVEL: u32 = 1;
+
+/// What kind of client a link is meant for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Profile {
+    /// zarr-python / xarray: understands shuffle and any byte order, so as
+    /// much as possible is passed through untouched.
+    Python,
+    /// Browser clients such as gridlook: zlib only, little-endian, and raw
+    /// data compressed because browsers are usually bandwidth-bound.
+    Browser,
+}
+
+impl Profile {
+    pub const ALL: [Profile; 2] = [Profile::Python, Profile::Browser];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Profile::Python => "python",
+            Profile::Browser => "browser",
+        }
+    }
+
+    /// Decide how `array` is served to this kind of client.
+    pub fn plan(&self, array: &Array) -> ServedArray {
+        let native = array.source.native_encoding();
+        match self {
+            Profile::Python => match native {
+                Some(encoding) => ServedArray {
+                    encoding,
+                    dtype: array.dtype,
+                    mode: Mode::PassThrough,
+                },
+                None => ServedArray {
+                    encoding: default_encoding(&array.dtype, true),
+                    dtype: array.dtype,
+                    mode: Mode::Transcode,
+                },
+            },
+            Profile::Browser => {
+                // Browsers are usually bandwidth-bound, so raw bytes get
+                // compressed rather than passed through.
+                let browser_safe = |e: &Encoding| {
+                    e.filters.is_empty() && matches!(e.compressor, Some(Filter::Deflate { .. }))
+                };
+                match native {
+                    Some(encoding)
+                        if browser_safe(&encoding) && array.dtype.order != ByteOrder::Big =>
+                    {
+                        ServedArray {
+                            encoding,
+                            dtype: array.dtype,
+                            mode: Mode::PassThrough,
+                        }
+                    }
+                    _ => ServedArray {
+                        encoding: default_encoding(&array.dtype, false),
+                        dtype: array.dtype.to_little(),
+                        mode: Mode::Transcode,
+                    },
+                }
+            }
+        }
+    }
+}
+
+fn default_encoding(dtype: &DType, allow_shuffle: bool) -> Encoding {
+    if allow_shuffle && dtype.size > 1 && dtype.kind != Kind::Char {
+        Encoding::shuffle_zlib(dtype.size, TRANSCODE_ZLIB_LEVEL)
+    } else {
+        Encoding::zlib(TRANSCODE_ZLIB_LEVEL)
+    }
+}
+
+impl fmt::Display for Profile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Profile {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "python" => Ok(Profile::Python),
+            "browser" => Ok(Profile::Browser),
+            other => Err(Error::other(format!("unknown profile {other:?}"))),
+        }
+    }
+}
+
+/// Whether chunks are passed through or decoded and re-encoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    PassThrough,
+    Transcode,
+}
+
+impl Mode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Mode::PassThrough => "pass-through",
+            Mode::Transcode => "transcode",
+        }
+    }
+}
+
+/// How one array is served: advertised encoding and dtype, and the mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServedArray {
+    pub encoding: Encoding,
+    pub dtype: DType,
+    pub mode: Mode,
+}
+
+/// All Zarr v2 metadata documents of a dataset for one profile.
+pub struct ZarrView {
+    pub profile: Profile,
+    /// Metadata keys (".zgroup", "var/.zarray", ...) and their JSON documents.
+    pub documents: BTreeMap<String, Value>,
+    pub served: HashMap<String, ServedArray>,
+}
+
+impl ZarrView {
+    pub fn build(dataset: &Dataset, profile: Profile) -> Self {
+        let mut documents = BTreeMap::new();
+        let mut served = HashMap::new();
+        documents.insert(".zgroup".to_string(), json!({"zarr_format": 2}));
+        documents.insert(".zattrs".to_string(), Value::Object(dataset.attrs.clone()));
+        for (name, array) in &dataset.arrays {
+            let plan = profile.plan(array);
+            documents.insert(format!("{name}/.zarray"), zarray_json(array, &plan));
+            let mut attrs: Map<String, Value> = array.attrs.clone();
+            attrs.insert(
+                "_ARRAY_DIMENSIONS".to_string(),
+                Value::from(array.dims.clone()),
+            );
+            documents.insert(format!("{name}/.zattrs"), Value::Object(attrs));
+            served.insert(name.clone(), plan);
+        }
+        ZarrView {
+            profile,
+            documents,
+            served,
+        }
+    }
+
+    /// The consolidated `.zmetadata` document.
+    pub fn consolidated(&self) -> Value {
+        let metadata: Map<String, Value> = self
+            .documents
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        json!({"zarr_consolidated_format": 1, "metadata": metadata})
+    }
+
+    /// Metadata document for `key`, including `.zmetadata`.
+    pub fn document(&self, key: &str) -> Option<Value> {
+        if key == ".zmetadata" {
+            return Some(self.consolidated());
+        }
+        self.documents.get(key).cloned()
+    }
+}
+
+fn zarray_json(array: &Array, plan: &ServedArray) -> Value {
+    json!({
+        "zarr_format": 2,
+        "shape": array.shape,
+        "chunks": array.chunks,
+        "dtype": plan.dtype.zarr_v2(),
+        "compressor": plan.encoding.compressor_json(),
+        "filters": plan.encoding.filters_json(),
+        "fill_value": array.fill_value.to_json(),
+        "order": "C",
+        "dimension_separator": ".",
+    })
+}
+
+/// Produce the bytes of chunk `idx` as advertised by `plan`.
+/// Returns `None` when the chunk is missing (served as 404).
+pub fn encode_chunk(array: &Array, plan: &ServedArray, idx: &[u64]) -> Result<Option<Vec<u8>>> {
+    let prefer_native = plan.mode == Mode::PassThrough;
+    let raw = match array.source.fetch(idx, prefer_native)? {
+        Chunk::Missing => return Ok(None),
+        Chunk::Native(bytes) if prefer_native => return Ok(Some(bytes)),
+        Chunk::Native(bytes) => {
+            let native = array.source.native_encoding().ok_or_else(|| {
+                Error::other(format!(
+                    "{}: source returned native bytes without a native encoding",
+                    array.name
+                ))
+            })?;
+            native.decode(bytes)?
+        }
+        Chunk::Raw(raw) => raw,
+    };
+    let mut raw = raw;
+    if raw.len() != array.chunk_nbytes() {
+        return Err(Error::other(format!(
+            "{}: chunk {:?} has {} bytes, expected {}",
+            array.name,
+            idx,
+            raw.len(),
+            array.chunk_nbytes()
+        )));
+    }
+    if array.dtype.needs_swap_to(plan.dtype.order) {
+        byteswap_in_place(&mut raw, array.dtype.size);
+    }
+    Ok(Some(plan.encoding.encode(&raw)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::fill::FillValue;
+    use crate::model::ArraySource;
+
+    struct BigEndianRaw;
+    impl ArraySource for BigEndianRaw {
+        fn native_encoding(&self) -> Option<Encoding> {
+            Some(Encoding::raw())
+        }
+        fn fetch(&self, _: &[u64], _: bool) -> Result<Chunk> {
+            Ok(Chunk::Native(
+                [1.5f32, -2.0]
+                    .iter()
+                    .flat_map(|v| v.to_be_bytes())
+                    .collect(),
+            ))
+        }
+        fn describe(&self) -> String {
+            "test".into()
+        }
+    }
+
+    fn array() -> Array {
+        Array {
+            name: "x".into(),
+            dims: vec!["n".into()],
+            shape: vec![2],
+            chunks: vec![2],
+            dtype: DType::new(Kind::Float, 4, ByteOrder::Big),
+            fill_value: FillValue::Float(f64::NAN),
+            attrs: Map::new(),
+            source: Arc::new(BigEndianRaw),
+        }
+    }
+
+    #[test]
+    fn python_passes_big_endian_through() {
+        let a = array();
+        let plan = Profile::Python.plan(&a);
+        assert_eq!(plan.mode, Mode::PassThrough);
+        assert_eq!(plan.dtype.zarr_v2(), ">f4");
+        let bytes = encode_chunk(&a, &plan, &[0]).unwrap().unwrap();
+        assert_eq!(
+            bytes,
+            [1.5f32, -2.0]
+                .iter()
+                .flat_map(|v| v.to_be_bytes())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn browser_gets_little_endian_zlib() {
+        let a = array();
+        let plan = Profile::Browser.plan(&a);
+        assert_eq!(plan.mode, Mode::Transcode);
+        assert_eq!(plan.dtype.zarr_v2(), "<f4");
+        let bytes = encode_chunk(&a, &plan, &[0]).unwrap().unwrap();
+        let raw = plan.encoding.decode(bytes).unwrap();
+        assert_eq!(
+            raw,
+            [1.5f32, -2.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn metadata_documents() {
+        let mut ds = Dataset::default();
+        ds.arrays.insert("x".into(), array());
+        let view = ZarrView::build(&ds, Profile::Browser);
+        let zarray = view.document("x/.zarray").unwrap();
+        assert_eq!(zarray["dtype"], "<f4");
+        assert_eq!(zarray["fill_value"], "NaN");
+        assert_eq!(zarray["compressor"]["id"], "zlib");
+        let zattrs = view.document("x/.zattrs").unwrap();
+        assert_eq!(zattrs["_ARRAY_DIMENSIONS"][0], "n");
+        let consolidated = view.document(".zmetadata").unwrap();
+        assert!(consolidated["metadata"]["x/.zarray"].is_object());
+        assert!(view.document("y/.zarray").is_none());
+    }
+}

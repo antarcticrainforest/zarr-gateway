@@ -1,0 +1,93 @@
+//! Cache of opened datasets.
+//!
+//! Opening a file reads its metadata only, but that still costs file system
+//! round trips, so descriptions are kept and revalidated against the file's
+//! identity (device, inode, size, mtime) at most every few seconds.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use zarr_gateway_core::{Dataset, Profile, Result, ZarrView};
+use zarr_gateway_formats::file::FileIdentity;
+
+/// How long a description is trusted before the file is `stat`ed again.
+const REVALIDATE_AFTER: Duration = Duration::from_secs(5);
+
+/// Most datasets kept at once.
+const CAPACITY: usize = 512;
+
+pub struct Loaded {
+    pub identity: FileIdentity,
+    pub dataset: Dataset,
+    python: ZarrView,
+    browser: ZarrView,
+}
+
+impl Loaded {
+    pub fn view(&self, profile: Profile) -> &ZarrView {
+        match profile {
+            Profile::Python => &self.python,
+            Profile::Browser => &self.browser,
+        }
+    }
+}
+
+struct Entry {
+    loaded: Arc<Loaded>,
+    checked: Instant,
+}
+
+#[derive(Default)]
+pub struct DatasetCache {
+    entries: Mutex<HashMap<PathBuf, Entry>>,
+}
+
+impl DatasetCache {
+    pub fn get(&self, path: &Path) -> Result<Arc<Loaded>> {
+        if let Some(e) = self.entries.lock().get(path)
+            && e.checked.elapsed() < REVALIDATE_AFTER
+        {
+            return Ok(e.loaded.clone());
+        }
+        let identity = FileIdentity::of(path)?;
+        {
+            let mut entries = self.entries.lock();
+            if let Some(e) = entries.get_mut(path)
+                && e.loaded.identity == identity
+            {
+                e.checked = Instant::now();
+                return Ok(e.loaded.clone());
+            }
+        }
+        // Not cached or changed: open it (outside the lock).
+        let dataset = zarr_gateway_formats::open(path)?;
+        let loaded = Arc::new(Loaded {
+            identity,
+            python: ZarrView::build(&dataset, Profile::Python),
+            browser: ZarrView::build(&dataset, Profile::Browser),
+            dataset,
+        });
+        let mut entries = self.entries.lock();
+        if entries.len() >= CAPACITY {
+            // Drop the entry checked longest ago.
+            if let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, e)| e.checked)
+                .map(|(k, _)| k.clone())
+            {
+                entries.remove(&oldest);
+            }
+        }
+        entries.insert(
+            path.to_path_buf(),
+            Entry {
+                loaded: loaded.clone(),
+                checked: Instant::now(),
+            },
+        );
+        Ok(loaded)
+    }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "zarr-gateway-formats"
+description = "Format adapters (netCDF3, netCDF4/HDF5, GRIB2) for zarr-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+zarr-gateway-core.workspace = true
+chrono.workspace = true
+grib.workspace = true
+hdf5.workspace = true
+hdf5-sys.workspace = true
+indexmap.workspace = true
+moka.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

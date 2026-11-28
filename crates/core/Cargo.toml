@@ -1,0 +1,14 @@
+[package]
+name = "zarr-gateway-core"
+description = "Virtual dataset model, codecs and Zarr v2 metadata for zarr-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+flate2.workspace = true
+indexmap.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,94 @@
+//! Positioned reads on source files.
+
+use std::fs::File;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use zarr_gateway_core::{Error, Result};
+
+/// An open source file. Reads use `pread`, so one handle can serve many
+/// concurrent chunk requests without locking.
+#[derive(Debug)]
+pub struct SourceFile {
+    file: File,
+    path: PathBuf,
+    len: u64,
+}
+
+impl SourceFile {
+    pub fn open(path: &Path) -> Result<Arc<Self>> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Arc::new(SourceFile {
+            file,
+            path: path.to_path_buf(),
+            len,
+        }))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Read exactly `len` bytes at `offset`.
+    pub fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        if offset.saturating_add(len as u64) > self.len {
+            return Err(Error::corrupt(format!(
+                "{}: read of {len} bytes at offset {offset} goes past the end of the file ({} bytes)",
+                self.path.display(),
+                self.len
+            )));
+        }
+        let mut buf = vec![0u8; len];
+        self.file.read_exact_at(&mut buf, offset)?;
+        Ok(buf)
+    }
+
+    /// Read up to `len` bytes at `offset`; shorter if the file ends first.
+    pub fn read_at_most(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        if offset >= self.len {
+            return Ok(Vec::new());
+        }
+        let len = len.min((self.len - offset) as usize);
+        self.read_at(offset, len)
+    }
+}
+
+/// What identifies a version of a file: if any of these change, cached
+/// descriptions of the file are stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_ns: i128,
+}
+
+impl FileIdentity {
+    pub fn of(path: &Path) -> std::io::Result<Self> {
+        let m = std::fs::metadata(path)?;
+        Ok(FileIdentity {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.size(),
+            mtime_ns: m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128,
+        })
+    }
+
+    /// Compact string suitable for an HTTP ETag.
+    pub fn tag(&self) -> String {
+        format!(
+            "{:x}-{:x}-{:x}-{:x}",
+            self.dev, self.ino, self.size, self.mtime_ns
+        )
+    }
+}
