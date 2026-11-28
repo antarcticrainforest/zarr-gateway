@@ -16,6 +16,69 @@ pub enum Filter {
     Deflate { level: u32 },
     /// HDF5 Fletcher-32 checksum appended to each chunk.
     Fletcher32,
+    /// LZ4 block with its uncompressed size in front (numcodecs `lz4`).
+    Lz4,
+    /// Zstandard frame (numcodecs `zstd`).
+    Zstd { level: i32 },
+}
+
+/// Compressor used when the gateway (re-)encodes chunks for a profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Codec {
+    /// zlib level 1: smallest of the three, slowest to compress and decompress.
+    Zlib,
+    /// LZ4: fastest on both ends, somewhat larger.
+    #[default]
+    Lz4,
+    /// Zstandard level 1: about zlib's size at several times its speed.
+    Zstd,
+}
+
+impl Codec {
+    pub const ALL: [Codec; 3] = [Codec::Zlib, Codec::Lz4, Codec::Zstd];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Codec::Zlib => "zlib",
+            Codec::Lz4 => "lz4",
+            Codec::Zstd => "zstd",
+        }
+    }
+
+    fn compressor(self) -> Filter {
+        match self {
+            Codec::Zlib => Filter::Deflate { level: 1 },
+            Codec::Lz4 => Filter::Lz4,
+            Codec::Zstd => Filter::Zstd { level: 1 },
+        }
+    }
+
+    /// This codec, after a byte shuffle of `elementsize` if that is > 1.
+    pub fn encoding(self, shuffle_elementsize: Option<usize>) -> Encoding {
+        Encoding {
+            filters: shuffle_elementsize
+                .filter(|&size| size > 1)
+                .map(|elementsize| vec![Filter::Shuffle { elementsize }])
+                .unwrap_or_default(),
+            compressor: Some(self.compressor()),
+        }
+    }
+}
+
+impl std::fmt::Display for Codec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Codec {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        Codec::ALL
+            .into_iter()
+            .find(|c| c.as_str() == s.trim().to_ascii_lowercase())
+            .ok_or_else(|| Error::other(format!("unknown codec {s:?}; use zlib, lz4 or zstd")))
+    }
 }
 
 /// A filter pipeline as stored in a source file, in the order the filters were
@@ -33,6 +96,8 @@ impl Pipeline {
             }
             data = match filter {
                 Filter::Deflate { .. } => inflate(&data)?,
+                Filter::Lz4 => lz4_decompress(&data)?,
+                Filter::Zstd { .. } => zstd_decompress(&data)?,
                 Filter::Shuffle { elementsize } => unshuffle(&data, *elementsize),
                 Filter::Fletcher32 => {
                     if data.len() < 4 {
@@ -117,6 +182,10 @@ impl Encoding {
         match &self.compressor {
             None => Ok(input.to_vec()),
             Some(Filter::Deflate { level }) => deflate(input, *level),
+            Some(Filter::Lz4) => Ok(lz4_flex::block::compress_prepend_size(input)),
+            Some(Filter::Zstd { level }) => {
+                zstd::bulk::compress(input, *level).map_err(|e| Error::other(format!("zstd: {e}")))
+            }
             Some(other) => Err(Error::other(format!(
                 "{other:?} is not a Zarr v2 compressor"
             ))),
@@ -127,6 +196,8 @@ impl Encoding {
         let mut data = match &self.compressor {
             None => encoded,
             Some(Filter::Deflate { .. }) => inflate(&encoded)?,
+            Some(Filter::Lz4) => lz4_decompress(&encoded)?,
+            Some(Filter::Zstd { .. }) => zstd_decompress(&encoded)?,
             Some(other) => {
                 return Err(Error::other(format!(
                     "{other:?} is not a Zarr v2 compressor"
@@ -163,6 +234,10 @@ impl Encoding {
         match &self.compressor {
             None => Value::Null,
             Some(Filter::Deflate { level }) => json!({"id": "zlib", "level": level}),
+            Some(Filter::Lz4) => json!({"id": "lz4", "acceleration": 1}),
+            Some(Filter::Zstd { level }) => {
+                json!({"id": "zstd", "level": level, "checksum": false})
+            }
             Some(other) => json!({"id": format!("{other:?}")}),
         }
     }
@@ -177,8 +252,11 @@ impl Encoding {
                 other => format!("{other:?}"),
             })
             .collect();
-        if let Some(Filter::Deflate { level }) = &self.compressor {
-            parts.push(format!("zlib({level})"));
+        match &self.compressor {
+            Some(Filter::Deflate { level }) => parts.push(format!("zlib({level})")),
+            Some(Filter::Lz4) => parts.push("lz4".into()),
+            Some(Filter::Zstd { level }) => parts.push(format!("zstd({level})")),
+            _ => {}
         }
         if parts.is_empty() {
             "raw".to_string()
@@ -186,6 +264,16 @@ impl Encoding {
             parts.join("+")
         }
     }
+}
+
+/// numcodecs LZ4: a little-endian u32 with the uncompressed size, then the block.
+fn lz4_decompress(data: &[u8]) -> Result<Vec<u8>> {
+    lz4_flex::block::decompress_size_prepended(data)
+        .map_err(|e| Error::corrupt(format!("lz4: {e}")))
+}
+
+fn zstd_decompress(data: &[u8]) -> Result<Vec<u8>> {
+    zstd::stream::decode_all(data).map_err(|e| Error::corrupt(format!("zstd: {e}")))
 }
 
 /// HDF5/numcodecs byte shuffle. Trailing bytes that do not fill a whole
@@ -297,5 +385,28 @@ mod tests {
         ]);
         // Deflate (stage 1) skipped for this chunk.
         assert_eq!(p.decode(shuffled, 0b10).unwrap(), data);
+    }
+
+    #[test]
+    fn codecs_round_trip() {
+        let raw: Vec<u8> = (0..4000u32)
+            .flat_map(|i| ((i / 64) as f32).to_le_bytes())
+            .collect();
+        for codec in Codec::ALL {
+            for shuffle in [None, Some(4)] {
+                let enc = codec.encoding(shuffle);
+                let packed = enc.encode(&raw).unwrap();
+                assert!(packed.len() < raw.len(), "{codec} did not compress");
+                assert_eq!(enc.decode(packed).unwrap(), raw, "{codec} {shuffle:?}");
+            }
+        }
+        // numcodecs' LZ4 layout: uncompressed size as little-endian u32 first.
+        let packed = Codec::Lz4.encoding(None).encode(&raw).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(packed[..4].try_into().unwrap()) as usize,
+            raw.len()
+        );
+        assert_eq!("ZSTD".parse::<Codec>().unwrap(), Codec::Zstd);
+        assert!("snappy".parse::<Codec>().is_err());
     }
 }

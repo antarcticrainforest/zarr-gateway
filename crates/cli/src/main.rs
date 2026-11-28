@@ -52,6 +52,10 @@ enum Command {
         /// Run without a token. Only allowed on a loopback address.
         #[arg(long)]
         no_token: bool,
+        /// Compressor when chunks are re-encoded for python clients
+        /// [default: from the config, else lz4].
+        #[arg(long, value_name = "zlib|lz4|zstd")]
+        python_codec: Option<zarr_gateway_core::Codec>,
     },
     /// Create signed links that open single files for anyone until they expire.
     ///
@@ -84,6 +88,9 @@ enum Command {
         /// Print JSON instead of a table.
         #[arg(long)]
         json: bool,
+        /// Compressor when chunks are re-encoded for python clients.
+        #[arg(long, value_name = "zlib|lz4|zstd", default_value = "lz4")]
+        python_codec: zarr_gateway_core::Codec,
     },
 }
 
@@ -104,7 +111,8 @@ fn main() -> ExitCode {
             bind,
             token,
             no_token,
-        } => serve(dirs, config, public, bind, token, no_token),
+            python_codec,
+        } => serve(dirs, config, public, bind, token, no_token, python_codec),
         Command::Link {
             files,
             config,
@@ -116,7 +124,17 @@ fn main() -> ExitCode {
             println!("{}", zarr_gateway_server::openapi_json());
             Ok(())
         }
-        Command::Inspect { files, json } => inspect(&files, json),
+        Command::Inspect {
+            files,
+            json,
+            python_codec,
+        } => inspect(
+            &files,
+            json,
+            &zarr_gateway_core::EncodingOptions {
+                python: python_codec,
+            },
+        ),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -154,6 +172,7 @@ fn serve(
     bind: Option<SocketAddr>,
     token: Option<String>,
     no_token: bool,
+    python_codec: Option<zarr_gateway_core::Codec>,
 ) -> anyhow::Result<()> {
     let config = match &config_path {
         Some(path) => config::Config::load(path)?,
@@ -187,6 +206,12 @@ fn serve(
         .map(|d| zarr_gateway_server::Root::new(d))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let links = config.links.settings()?;
+    let encoding = zarr_gateway_core::EncodingOptions {
+        python: match python_codec {
+            Some(codec) => codec,
+            None => config.encoding.python()?,
+        },
+    };
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async move {
         let listener = tokio::net::TcpListener::bind(bind)
@@ -229,6 +254,7 @@ fn serve(
             public: public.into_iter().map(|r| r.given).collect(),
             token,
             links,
+            encoding,
         };
         zarr_gateway_server::serve(config, listener).await
     })
@@ -318,18 +344,22 @@ fn link(
     Ok(())
 }
 
-fn inspect(files: &[PathBuf], as_json: bool) -> anyhow::Result<()> {
+fn inspect(
+    files: &[PathBuf],
+    as_json: bool,
+    encoding: &zarr_gateway_core::EncodingOptions,
+) -> anyhow::Result<()> {
     let mut reports = Vec::new();
     let mut failed = false;
     for path in files {
         match zarr_gateway_formats::open(path) {
             Ok(dataset) => {
                 if as_json {
-                    let mut v = zarr_gateway_server::describe(&dataset);
+                    let mut v = zarr_gateway_server::describe(&dataset, encoding);
                     v["file"] = serde_json::Value::from(path.to_string_lossy());
                     reports.push(v);
                 } else {
-                    print_table(path, &dataset);
+                    print_table(path, &dataset, encoding);
                 }
             }
             Err(e) => {
@@ -354,7 +384,11 @@ fn inspect(files: &[PathBuf], as_json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn print_table(path: &std::path::Path, dataset: &zarr_gateway_core::Dataset) {
+fn print_table(
+    path: &std::path::Path,
+    dataset: &zarr_gateway_core::Dataset,
+    encoding: &zarr_gateway_core::EncodingOptions,
+) {
     let dims = |v: &[u64]| {
         if v.is_empty() {
             "scalar".to_string()
@@ -375,7 +409,7 @@ fn print_table(path: &std::path::Path, dataset: &zarr_gateway_core::Dataset) {
     ]];
     for a in dataset.arrays.values() {
         let served = |p: Profile| {
-            let plan = p.plan(a);
+            let plan = p.plan(a, encoding);
             match plan.mode {
                 zarr_gateway_core::Mode::PassThrough => "pass-through".to_string(),
                 zarr_gateway_core::Mode::Transcode => {
@@ -444,10 +478,12 @@ mod tests {
             bind,
             token,
             no_token,
+            python_codec,
         } = cli.command
         else {
             panic!("not serve");
         };
+        assert_eq!(python_codec, None);
         assert_eq!(dirs, [PathBuf::from("/a"), PathBuf::from("/b")]);
         assert_eq!(public, [PathBuf::from("/a/pub"), PathBuf::from("/b/pub")]);
         assert_eq!(bind.unwrap().port(), 9000);
@@ -456,6 +492,15 @@ mod tests {
         assert!(!no_token);
         assert!(
             Cli::try_parse_from(["zarr-gateway", "serve", "/a", "-t", "x", "--no-token"]).is_err()
+        );
+        let cli =
+            Cli::try_parse_from(["zarr-gateway", "serve", "/a", "--python-codec", "zstd"]).unwrap();
+        let Command::Serve { python_codec, .. } = cli.command else {
+            panic!("not serve");
+        };
+        assert_eq!(python_codec, Some(zarr_gateway_core::Codec::Zstd));
+        assert!(
+            Cli::try_parse_from(["zarr-gateway", "serve", "/a", "--python-codec", "gzip"]).is_err()
         );
     }
 }

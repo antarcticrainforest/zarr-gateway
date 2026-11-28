@@ -6,13 +6,19 @@ use std::str::FromStr;
 
 use serde_json::{Map, Value, json};
 
-use crate::codec::{Encoding, Filter};
+use crate::codec::{Codec, Encoding, Filter};
 use crate::dtype::{ByteOrder, DType, Kind, byteswap_in_place};
 use crate::error::{Error, Result};
 use crate::model::{Array, Chunk, Dataset};
 
-/// zlib level used whenever the gateway has to (re-)compress a chunk.
-pub const TRANSCODE_ZLIB_LEVEL: u32 = 1;
+/// How chunks are encoded when they cannot be passed through.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct EncodingOptions {
+    /// Compressor for the python profile; zarr-python and xarray read all
+    /// of them through numcodecs. The browser profile always uses zlib,
+    /// which every Zarr reader in browsers supports.
+    pub python: Codec,
+}
 
 /// What kind of client a link is meant for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -36,7 +42,7 @@ impl Profile {
     }
 
     /// Decide how `array` is served to this kind of client.
-    pub fn plan(&self, array: &Array) -> ServedArray {
+    pub fn plan(&self, array: &Array, options: &EncodingOptions) -> ServedArray {
         let native = array.source.native_encoding();
         match self {
             Profile::Python => match native {
@@ -46,7 +52,7 @@ impl Profile {
                     mode: Mode::PassThrough,
                 },
                 None => ServedArray {
-                    encoding: default_encoding(&array.dtype, true),
+                    encoding: options.python.encoding(shuffle_size(&array.dtype)),
                     dtype: array.dtype,
                     mode: Mode::Transcode,
                 },
@@ -68,7 +74,7 @@ impl Profile {
                         }
                     }
                     _ => ServedArray {
-                        encoding: default_encoding(&array.dtype, false),
+                        encoding: Codec::Zlib.encoding(None),
                         dtype: array.dtype.to_little(),
                         mode: Mode::Transcode,
                     },
@@ -78,12 +84,9 @@ impl Profile {
     }
 }
 
-fn default_encoding(dtype: &DType, allow_shuffle: bool) -> Encoding {
-    if allow_shuffle && dtype.size > 1 && dtype.kind != Kind::Char {
-        Encoding::shuffle_zlib(dtype.size, TRANSCODE_ZLIB_LEVEL)
-    } else {
-        Encoding::zlib(TRANSCODE_ZLIB_LEVEL)
-    }
+/// Element size to byte-shuffle by before compressing, if that helps.
+fn shuffle_size(dtype: &DType) -> Option<usize> {
+    (dtype.size > 1 && dtype.kind != Kind::Char).then_some(dtype.size)
 }
 
 impl fmt::Display for Profile {
@@ -136,13 +139,13 @@ pub struct ZarrView {
 }
 
 impl ZarrView {
-    pub fn build(dataset: &Dataset, profile: Profile) -> Self {
+    pub fn build(dataset: &Dataset, profile: Profile, options: &EncodingOptions) -> Self {
         let mut documents = BTreeMap::new();
         let mut served = HashMap::new();
         documents.insert(".zgroup".to_string(), json!({"zarr_format": 2}));
         documents.insert(".zattrs".to_string(), Value::Object(dataset.attrs.clone()));
         for (name, array) in &dataset.arrays {
-            let plan = profile.plan(array);
+            let plan = profile.plan(array, options);
             documents.insert(format!("{name}/.zarray"), zarray_json(array, &plan));
             let mut attrs: Map<String, Value> = array.attrs.clone();
             attrs.insert(
@@ -268,7 +271,7 @@ mod tests {
     #[test]
     fn python_passes_big_endian_through() {
         let a = array();
-        let plan = Profile::Python.plan(&a);
+        let plan = Profile::Python.plan(&a, &EncodingOptions::default());
         assert_eq!(plan.mode, Mode::PassThrough);
         assert_eq!(plan.dtype.zarr_v2(), ">f4");
         let bytes = encode_chunk(&a, &plan, &[0]).unwrap().unwrap();
@@ -284,7 +287,7 @@ mod tests {
     #[test]
     fn browser_gets_little_endian_zlib() {
         let a = array();
-        let plan = Profile::Browser.plan(&a);
+        let plan = Profile::Browser.plan(&a, &EncodingOptions::default());
         assert_eq!(plan.mode, Mode::Transcode);
         assert_eq!(plan.dtype.zarr_v2(), "<f4");
         let bytes = encode_chunk(&a, &plan, &[0]).unwrap().unwrap();
@@ -302,7 +305,7 @@ mod tests {
     fn metadata_documents() {
         let mut ds = Dataset::default();
         ds.arrays.insert("x".into(), array());
-        let view = ZarrView::build(&ds, Profile::Browser);
+        let view = ZarrView::build(&ds, Profile::Browser, &EncodingOptions::default());
         let zarray = view.document("x/.zarray").unwrap();
         assert_eq!(zarray["dtype"], "<f4");
         assert_eq!(zarray["fill_value"], "NaN");
@@ -312,5 +315,40 @@ mod tests {
         let consolidated = view.document(".zmetadata").unwrap();
         assert!(consolidated["metadata"]["x/.zarray"].is_object());
         assert!(view.document("y/.zarray").is_none());
+    }
+
+    #[test]
+    fn python_transcode_uses_the_chosen_codec() {
+        // A source without a Zarr equivalent (here: no native encoding) is
+        // re-encoded with the configured codec, shuffled by element size.
+        struct Opaque;
+        impl ArraySource for Opaque {
+            fn native_encoding(&self) -> Option<Encoding> {
+                None
+            }
+            fn fetch(&self, _idx: &[u64], _prefer_native: bool) -> Result<Chunk> {
+                Ok(Chunk::Raw(
+                    [1.5f32, -2.0]
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect(),
+                ))
+            }
+            fn describe(&self) -> String {
+                "opaque".into()
+            }
+        }
+        let mut a = array();
+        a.dtype = DType::new(Kind::Float, 4, ByteOrder::Little);
+        a.source = Arc::new(Opaque);
+        for codec in Codec::ALL {
+            let plan = Profile::Python.plan(&a, &EncodingOptions { python: codec });
+            assert_eq!(plan.encoding, codec.encoding(Some(4)));
+            let bytes = encode_chunk(&a, &plan, &[0]).unwrap().unwrap();
+            assert_eq!(plan.encoding.decode(bytes).unwrap().len(), 8);
+            // The browser profile ignores the setting.
+            let browser = Profile::Browser.plan(&a, &EncodingOptions { python: codec });
+            assert_eq!(browser.encoding, Codec::Zlib.encoding(None));
+        }
     }
 }

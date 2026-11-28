@@ -6,7 +6,7 @@ members = ["crates/core", "crates/formats", "crates/server", "crates/cli"]
 version = "0.1.0"
 edition = "2024"
 license = "BSD-3-Clause"
-rust-version = "1.85"
+rust-version = "1.88"
 authors = ["zarr-gateway contributors"]
 
 [workspace.dependencies]
@@ -30,6 +30,7 @@ hdf5 = { package = "hdf5-metno", version = "0.15", features = ["static", "zlib"]
 hdf5-sys = { package = "hdf5-metno-sys", version = "0.12" }
 indexmap = "2"
 libc = "0.2"
+lz4_flex = "0.14"
 moka = { version = "0.12", features = ["sync"] }
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
@@ -38,6 +39,7 @@ sha2 = "0.11"
 tempfile = "3"
 thiserror = "2"
 toml = "1"
+zstd = "0.14"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"

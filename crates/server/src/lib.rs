@@ -92,6 +92,8 @@ pub struct Config {
     pub token: Option<String>,
     /// Signed links.
     pub links: LinkSettings,
+    /// How chunks are encoded when they cannot be passed through.
+    pub encoding: zarr_gateway_core::EncodingOptions,
 }
 
 /// Settings for signed links.
@@ -325,7 +327,7 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
             default_expiry: config.links.default_expiry,
             max_expiry: config.links.max_expiry,
         },
-        cache: DatasetCache::default(),
+        cache: DatasetCache::new(config.encoding),
         stores: store_cache(),
     });
     let cors = CorsLayer::new()
@@ -955,7 +957,10 @@ async fn serve_key(
 }
 
 /// JSON summary of how a dataset is served, used by `inspect --json`.
-pub fn describe(dataset: &zarr_gateway_core::Dataset) -> Value {
+pub fn describe(
+    dataset: &zarr_gateway_core::Dataset,
+    encoding: &zarr_gateway_core::EncodingOptions,
+) -> Value {
     let arrays: Vec<Value> = dataset
         .arrays
         .values()
@@ -963,7 +968,7 @@ pub fn describe(dataset: &zarr_gateway_core::Dataset) -> Value {
             let plans: serde_json::Map<String, Value> = Profile::ALL
                 .iter()
                 .map(|p| {
-                    let plan = p.plan(a);
+                    let plan = p.plan(a, encoding);
                     (
                         p.as_str().to_string(),
                         json!({

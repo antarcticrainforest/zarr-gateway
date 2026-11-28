@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use zarr_gateway_core::{Dataset, Profile, Result, ZarrView};
+use zarr_gateway_core::{Dataset, EncodingOptions, Profile, Result, ZarrView};
 use zarr_gateway_formats::file::FileIdentity;
 
 /// How long a description is trusted before the file is `stat`ed again.
@@ -43,9 +43,18 @@ struct Entry {
 #[derive(Default)]
 pub struct DatasetCache {
     entries: Mutex<HashMap<PathBuf, Entry>>,
+    encoding: EncodingOptions,
 }
 
 impl DatasetCache {
+    /// A cache whose views encode re-encoded chunks as `encoding` says.
+    pub fn new(encoding: EncodingOptions) -> Self {
+        Self {
+            entries: Mutex::default(),
+            encoding,
+        }
+    }
+
     pub fn get(&self, path: &Path) -> Result<Arc<Loaded>> {
         if let Some(e) = self.entries.lock().get(path)
             && e.checked.elapsed() < REVALIDATE_AFTER
@@ -66,8 +75,8 @@ impl DatasetCache {
         let dataset = zarr_gateway_formats::open(path)?;
         let loaded = Arc::new(Loaded {
             identity,
-            python: ZarrView::build(&dataset, Profile::Python),
-            browser: ZarrView::build(&dataset, Profile::Browser),
+            python: ZarrView::build(&dataset, Profile::Python, &self.encoding),
+            browser: ZarrView::build(&dataset, Profile::Browser, &self.encoding),
             dataset,
         });
         let mut entries = self.entries.lock();

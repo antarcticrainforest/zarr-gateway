@@ -14,9 +14,9 @@ pub mod fill;
 pub mod model;
 pub mod zarr_v2;
 
-pub use codec::{Encoding, Filter, Pipeline};
+pub use codec::{Codec, Encoding, Filter, Pipeline};
 pub use dtype::{ByteOrder, DType, Kind};
 pub use error::{Error, Result};
 pub use fill::FillValue;
 pub use model::{Array, ArraySource, Chunk, Dataset};
-pub use zarr_v2::{Mode, Profile, ServedArray, ZarrView};
+pub use zarr_v2::{EncodingOptions, Mode, Profile, ServedArray, ZarrView};

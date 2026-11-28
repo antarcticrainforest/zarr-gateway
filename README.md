@@ -64,9 +64,13 @@ global lock. GRIB values are decoded by the pure-Rust
 - `python`: zarr-python and xarray understand shuffle and big-endian data, so
   everything with a Zarr equivalent is passed through untouched (HDF5
   shuffle+deflate becomes `filters: [shuffle]`, `compressor: zlib`; netCDF3
-  stays raw big-endian).
+  stays raw big-endian). Everything else, such as GRIB, is re-encoded as
+  shuffle + LZ4, which numcodecs decodes several times faster than zlib.
+  `[encoding] python = "zlib" | "lz4" | "zstd"` in the config, or
+  `--python-codec`, picks the codec; zstd gives somewhat smaller chunks.
 - `browser`: zlib only, little-endian, and raw data compressed, because
-  browsers are usually bandwidth-bound.
+  browsers are usually bandwidth-bound and zlib is what every browser Zarr
+  reader supports.
 
 `zarr-gateway inspect FILE` shows, for every array, how it is stored and
 whether each profile passes it through or transcodes it.
@@ -130,6 +134,7 @@ then the defaults:
 | address | `-b, --bind` or `ZARR_GATEWAY_BIND` | `bind` (default `127.0.0.1:8321`) |
 | token | `-t, --token` or `ZARR_GATEWAY_TOKEN`; `--no-token` | `token` (default: random) |
 | config file | `-c, --config` or `ZARR_GATEWAY_CONFIG` | |
+| python codec | `--python-codec` | `[encoding] python` (default `lz4`) |
 
 `DIR` and `--public` replace the lists from the config rather than adding
 to them. Link settings come from the config only.
@@ -149,6 +154,9 @@ default_expiry = 7                  # days, may be fractional; -1 = never
 max_expiry     = 30                 # -1 = no limit
 key_file       = "~/.config/zarr-gateway/link.key"   # created if missing (mode 0600)
 # key          = "…"                # or the key itself, at least 32 characters
+
+[encoding]
+python = "lz4"                      # re-encoding for python clients: zlib, lz4 or zstd
 ```
 
 Relative paths are relative to the config file. A file holding a secret

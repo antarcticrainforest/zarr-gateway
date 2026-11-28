@@ -53,6 +53,27 @@ pub struct Config {
     pub public_url: Option<String>,
     #[serde(default)]
     pub links: Links,
+    #[serde(default)]
+    pub encoding: EncodingSection,
+}
+
+/// `[encoding]`: how chunks are encoded when they cannot be passed through.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncodingSection {
+    /// Compressor for python clients: "zlib", "lz4" (default) or "zstd".
+    pub python: Option<String>,
+}
+
+impl EncodingSection {
+    pub fn python(&self) -> anyhow::Result<zarr_gateway_core::Codec> {
+        match &self.python {
+            None => Ok(zarr_gateway_core::Codec::default()),
+            Some(name) => name
+                .parse()
+                .map_err(|e| anyhow::anyhow!("encoding.python: {e}")),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -550,6 +571,38 @@ mod tests {
         let err = format!("{:#}", Config::load_with(&missing, &env).unwrap_err());
         assert!(
             err.contains("dirs[0]") && err.contains("NOPE is not set"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn encoding_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = write(
+            dir.path(),
+            "a.toml",
+            "[encoding]\npython = \"zstd\"\n",
+            0o644,
+        );
+        let python = Config::load(&ok).unwrap().encoding.python().unwrap();
+        assert_eq!(python, zarr_gateway_core::Codec::Zstd);
+        let default = write(dir.path(), "b.toml", "dirs = [\"/x\"]\n", 0o644);
+        let python = Config::load(&default).unwrap().encoding.python().unwrap();
+        assert_eq!(python, zarr_gateway_core::Codec::Lz4);
+        let bad = write(
+            dir.path(),
+            "c.toml",
+            "[encoding]\npython = \"gzip\"\n",
+            0o644,
+        );
+        let err = Config::load(&bad)
+            .unwrap()
+            .encoding
+            .python()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("encoding.python") && err.contains("zlib, lz4 or zstd"),
             "{err}"
         );
     }
