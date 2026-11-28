@@ -1,0 +1,49 @@
+# ---------------------------------------------------------------------------
+# zarr-gateway: development config
+#
+# For working on the gateway itself, or trying it on your own machine. Put
+# this file in the repository root (paths below are relative to this file).
+#
+#   just bench-data                       # creates target/bench/*.nc|grib2
+#   chmod 600 dev.toml                    # required: it contains secrets
+#   just serve-config dev.toml            # or: zarr-gateway serve --config dev.toml
+#
+# Open the portal URL it prints, type a path such as
+#   <repo>/target/bench/small.nc
+# and paste the browser URL into gridlook.
+#
+# Everything here is fine for a laptop and wrong for anything shared:
+# fixed, guessable token and key, loopback only.
+# ---------------------------------------------------------------------------
+
+# Loopback only: nothing outside this machine can connect.
+bind = "127.0.0.1:8321"
+
+# A fixed token, so the URLs you paste into gridlook keep working across
+# restarts. In URLs it is the segment after /z/: /z/dev/browser/...
+token = "dev"
+
+# What may be served. Add your own data directories as needed.
+dirs = [
+    "target/bench",
+    # "~/data",
+    # "${SCRATCH}/experiments",
+]
+
+# Files under these prefixes open without a token: /z/-/browser/...
+# Handy for testing what anonymous users (and gridlook without login) see.
+public = [
+    # "target/bench",
+]
+
+[links]
+allow_public = true
+
+# Short default (1 hour) so test links do not pile up; no upper limit.
+default_expiry = 0.042
+max_expiry = -1
+
+# A fixed key, so links survive restarts and `zarr-gateway link` (which
+# signs without the server) matches the running gateway. Any string of at
+# least 32 characters works; for dev a readable one is fine.
+key = "dev-only-link-key-0123456789abcdef"

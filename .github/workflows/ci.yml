@@ -53,5 +53,4 @@ jobs:
           python bench/make_bench_data.py /tmp/bench
           bin/zarr-gateway serve /tmp/bench --bind 127.0.0.1:8321 --token bench &
           sleep 2
-          ID=$(python -c "import base64;print(base64.urlsafe_b64encode(b'small.nc').decode().rstrip('='))")
-          python bench/replay.py "http://127.0.0.1:8321/z/bench/browser/$ID"
+          python bench/replay.py "http://127.0.0.1:8321/z/bench/browser$(realpath /tmp/bench)/small.zarr"

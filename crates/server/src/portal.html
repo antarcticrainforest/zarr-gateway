@@ -5,77 +5,179 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>zarr-gateway</title>
 <style>
-  :root { color-scheme: light dark; --muted: #6b7280; --line: #d1d5db; --accent: #2563eb; }
+  :root { color-scheme: light dark; --muted: #6b7280; --line: #d1d5db; --accent: #2563eb; --bad: #dc2626; }
   body { font: 15px/1.45 system-ui, sans-serif; margin: 0; padding: 2rem; max-width: 72rem; }
   h1 { font-size: 1.4rem; margin: 0 0 .25rem; }
   p.sub { color: var(--muted); margin: 0 0 1.25rem; }
-  input[type=search] { width: 100%; max-width: 28rem; padding: .45rem .6rem; font: inherit;
-    border: 1px solid var(--line); border-radius: 6px; margin-bottom: 1rem; }
-  table { border-collapse: collapse; width: 100%; }
-  th, td { text-align: left; padding: .45rem .5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
-  th { font-weight: 600; font-size: .85rem; color: var(--muted); }
-  td.path { font-family: ui-monospace, monospace; word-break: break-all; }
-  td.num { text-align: right; white-space: nowrap; }
-  button { font: inherit; font-size: .85rem; padding: .2rem .55rem; margin: 0 .25rem .25rem 0;
+  form { display: flex; gap: .5rem; max-width: 52rem; margin-bottom: 1rem; }
+  input[type=text] { flex: 1; padding: .45rem .6rem; font: inherit; font-family: ui-monospace, monospace;
+    border: 1px solid var(--line); border-radius: 6px; }
+  button { font: inherit; font-size: .85rem; padding: .3rem .65rem; margin: 0 .25rem .25rem 0;
     border: 1px solid var(--line); border-radius: 5px; background: transparent; cursor: pointer; }
   button:hover { border-color: var(--accent); color: var(--accent); }
   #status { color: var(--muted); }
+  #status.error { color: var(--bad); }
+  table { border-collapse: collapse; width: 100%; margin-top: .75rem; }
+  th, td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 600; font-size: .85rem; color: var(--muted); }
+  td.mono { font-family: ui-monospace, monospace; }
   code { font-family: ui-monospace, monospace; font-size: .9em; }
+  ul.roots { margin: 0 0 1.25rem; padding-left: 1.2rem; color: var(--muted); }
+  ul.roots code { cursor: pointer; }
+  ul.roots code:hover { color: var(--accent); }
+  .tag { font-size: .75rem; border: 1px solid var(--line); border-radius: 4px; padding: 0 .3rem; margin-left: .3rem; }
+  #share { margin: .75rem 0 0; padding: .75rem; border: 1px solid var(--line); border-radius: 6px; max-width: 52rem; }
+  #share input { width: 6rem; padding: .25rem .4rem; font: inherit; border: 1px solid var(--line); border-radius: 5px; }
+  #share .hint { color: var(--muted); font-size: .85rem; }
+  #link-out { margin-top: .5rem; }
 </style>
 </head>
 <body>
 <h1>zarr-gateway</h1>
-<p class="sub" id="root"></p>
-<input type="search" id="filter" placeholder="Filter by path…" autofocus>
-<p id="status">Loading…</p>
-<table id="table" hidden>
-  <thead><tr><th>Path</th><th>Format</th><th class="num">Size</th><th>Zarr links</th></tr></thead>
-  <tbody></tbody>
-</table>
+<p class="sub">Serving files under:</p>
+<ul class="roots" id="roots">__ZG_ROOTS__</ul>
+<form id="form">
+  <input type="text" id="path" placeholder="absolute path of a netCDF, HDF5 or GRIB file"
+         autofocus spellcheck="false" autocomplete="off">
+  <button type="submit">Open</button>
+</form>
+<p id="status"></p>
+<div id="result" hidden>
+  <div id="links"></div>
+  <div id="share" hidden>
+    <label>Public link, valid for <input type="number" id="days" step="any"> days</label>
+    <button type="button" id="make-link">Create public link</button>
+    <span class="hint" id="limit"></span>
+    <div id="link-out"></div>
+  </div>
+  <table>
+    <thead><tr><th>Variable</th><th>Dimensions</th><th>Shape</th><th>Chunks</th><th>Type</th></tr></thead>
+    <tbody></tbody>
+  </table>
+</div>
+<script type="application/json" id="link-settings">__ZG_LINKS__</script>
 <script>
 (() => {
-  const token = new URLSearchParams(location.search).get("token") || "-";
+  const params = new URLSearchParams(location.search);
+  const token = params.get("token") || "-";
   const base = location.origin;
-  const zarrUrl = (id, profile) => `${base}/z/${encodeURIComponent(token)}/${profile}/${id}`;
-  const fmtSize = (n) => {
-    const u = ["B", "kB", "MB", "GB", "TB"]; let i = 0;
-    while (n >= 1000 && i < u.length - 1) { n /= 1000; i++; }
-    return `${n.toFixed(i ? 1 : 0)} ${u[i]}`;
+  const $ = (id) => document.getElementById(id);
+
+  // A file is addressed by its absolute path with a known extension replaced
+  // by ".zarr" (tas.nc -> tas.zarr); "full" keeps the name (tas.nc.zarr), for
+  // when the short form matches several files.
+  const extensions = ["nc", "nc4", "netcdf", "cdf", "h5", "hdf5", "he5", "hdf", "grib2", "grb2", "grib", "grb"];
+  const storePath = (path, full) => {
+    const m = path.match(/^(.*\/[^/]+)\.([^./]+)$/);
+    return (!full && m && extensions.includes(m[2].toLowerCase()) ? m[1] : path) + ".zarr";
   };
+  let fullNames = false;
+  const zarrUrl = (path, profile) =>
+    `${base}/z/${encodeURIComponent(token)}/${profile}` + storePath(path, fullNames).split("/").map(encodeURIComponent).join("/");
+
   const copy = async (text, button) => {
     try { await navigator.clipboard.writeText(text); } catch { prompt("Copy:", text); return; }
     const old = button.textContent; button.textContent = "Copied"; setTimeout(() => button.textContent = old, 1200);
   };
-  let rows = [];
-  const render = () => {
-    const q = document.getElementById("filter").value.toLowerCase();
-    const tbody = document.querySelector("#table tbody");
+  const status = (text, isError = false) => { $("status").textContent = text; $("status").className = isError ? "error" : ""; };
+  const linkSettings = JSON.parse($("link-settings").textContent);
+  const days = (d) => `${d} day${d === 1 ? "" : "s"}`;
+  const reasons = { 401: "Wrong token.", 403: "This path is not under a served directory.", 404: "No such file." };
+
+  const open = async (path) => {
+    path = path.trim();
+    $("result").hidden = true;
+    if (!path) { status(""); return; }
+    if (!path.startsWith("/")) { status("Enter an absolute path, starting with /.", true); return; }
+    const here = new URL(location.href);
+    here.searchParams.set("path", path);
+    history.replaceState(null, "", here);
+
+    status("Opening…");
+    let response;
+    fullNames = false;
+    try {
+      response = await fetch(`${zarrUrl(path, "python")}/.zmetadata`);
+      // tas.zarr matches several files (tas.nc, tas.grib2): name this one in full.
+      if (response.status === 409) {
+        fullNames = true;
+        response = await fetch(`${zarrUrl(path, "python")}/.zmetadata`);
+      }
+    }
+    catch (e) { status(`Request failed: ${e.message}`, true); return; }
+    if (!response.ok) {
+      status(reasons[response.status] || `Cannot open this file: ${await response.text()}`, true);
+      return;
+    }
+    const meta = (await response.json()).metadata;
+    // Files under a public prefix are served as "public": give URLs without the token.
+    const isPublic = (response.headers.get("cache-control") || "").startsWith("public");
+    const urlFor = (profile) => isPublic ? zarrUrl(path, profile).replace(`/z/${encodeURIComponent(token)}/`, "/z/-/") : zarrUrl(path, profile);
+
+    const links = $("links");
+    links.replaceChildren();
+    const buttons = (target, browserUrl, pythonUrl) => {
+      const add = (label, text) => {
+        const b = document.createElement("button");
+        b.textContent = label; b.onclick = () => copy(text, b); target.append(b);
+      };
+      add("Browser URL (gridlook)", browserUrl);
+      add("Python URL", pythonUrl);
+      add("xarray snippet", `import xarray as xr\nds = xr.open_zarr("${pythonUrl}", consolidated=True, zarr_format=2)`);
+    };
+    buttons(links, urlFor("browser"), urlFor("python"));
+    if (isPublic) {
+      const note = document.createElement("span");
+      note.className = "tag"; note.textContent = "public: these URLs need no token"; links.append(note);
+    }
+    $("share").hidden = !linkSettings.enabled || isPublic;
+    $("link-out").replaceChildren();
+    $("days").value = linkSettings.default;
+    $("limit").textContent = linkSettings.max === -1 ? "-1 = never." : `-1 = never. At most ${days(linkSettings.max)}.`;
+    $("make-link").onclick = async () => {
+      const out = $("link-out");
+      out.textContent = "Creating…";
+      let r;
+      try {
+        r = await fetch(`${base}/api/links?token=${encodeURIComponent(token)}`, {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ path, expires: Number($("days").value) }),
+        });
+      } catch (e) { out.textContent = `Request failed: ${e.message}`; return; }
+      if (!r.ok) { out.textContent = `Cannot create the link: ${await r.text()}`; return; }
+      const made = await r.json();
+      out.replaceChildren();
+      buttons(out, base + made.browser, base + made.python);
+      const when = document.createElement("span");
+      when.className = "hint";
+      when.textContent = made.expires_at ? ` valid until ${new Date(made.expires_at * 1000).toLocaleString()}` : " never expires";
+      out.append(when);
+    };
+
+    const tbody = document.querySelector("#result tbody");
     tbody.replaceChildren();
-    for (const d of rows) {
-      if (q && !d.path.toLowerCase().includes(q)) continue;
+    const names = Object.keys(meta).filter((k) => k.endsWith("/.zarray")).map((k) => k.slice(0, -8));
+    for (const name of names) {
+      const arr = meta[`${name}/.zarray`];
+      const dims = (meta[`${name}/.zattrs`] || {})._ARRAY_DIMENSIONS || [];
       const tr = document.createElement("tr");
-      const td = (cls, text) => { const c = document.createElement("td"); if (cls) c.className = cls; c.textContent = text; tr.append(c); return c; };
-      td("path", d.path); td("", d.format); td("num", fmtSize(d.size));
-      const links = td("", "");
-      const mk = (label, text) => { const b = document.createElement("button"); b.textContent = label; b.onclick = () => copy(text, b); links.append(b); };
-      mk("Browser URL (gridlook)", zarrUrl(d.id, "browser"));
-      mk("Python URL", zarrUrl(d.id, "python"));
-      mk("xarray snippet", `import xarray as xr\nds = xr.open_zarr("${zarrUrl(d.id, "python")}", consolidated=True, zarr_format=2)`);
+      for (const [text, mono] of [[name, true], [dims.join(", "), false], [arr.shape.join(" × "), false],
+                                  [arr.chunks.join(" × "), false], [arr.dtype, true]]) {
+        const td = document.createElement("td");
+        td.textContent = text; if (mono) td.className = "mono"; tr.append(td);
+      }
       tbody.append(tr);
     }
+    status(`${names.length} variable(s)`);
+    $("result").hidden = false;
   };
-  fetch(`${base}/api/datasets?token=${encodeURIComponent(token)}`)
-    .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
-    .then((data) => {
-      rows = data.datasets;
-      document.getElementById("root").textContent =
-        `${rows.length} file(s) under ${data.root}` + (data.truncated ? " (list truncated)" : "");
-      document.getElementById("status").hidden = true;
-      document.getElementById("table").hidden = false;
-      render();
-    })
-    .catch((e) => { document.getElementById("status").textContent = `Could not list files: ${e.message}`; });
-  document.getElementById("filter").addEventListener("input", render);
+
+  // Clicking a served directory starts the path with it.
+  for (const code of document.querySelectorAll("#roots code")) {
+    code.addEventListener("click", () => { const f = $("path"); f.value = code.textContent.replace(/\/?$/, "/"); f.focus(); });
+  }
+  $("form").addEventListener("submit", (e) => { e.preventDefault(); open($("path").value); });
+  if (params.get("path")) { $("path").value = params.get("path"); open(params.get("path")); }
 })();
 </script>
 </body>

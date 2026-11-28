@@ -64,30 +64,43 @@ clean:
     cargo clean
     rm -rf .pytest_cache tests/conformance/fixtures
 
-# Serve DIR with a fixed token, so links stay valid across restarts
+# Serve one or more directories with a fixed token, so links stay valid across restarts
 [group('run')]
-serve dir *args: release
-    {{bin}} serve {{quote(dir)}} --bind {{bind}} --token {{token}} {{args}}
+[positional-arguments]
+serve +dirs: release
+    {{bin}} serve --bind {{bind}} --token {{token}} "$@"
+
+# Serve with a config file (token, directories, public prefixes, links)
+[group('run')]
+serve-config config *args: release
+    {{bin}} serve --config {{quote(config)}} {{args}}
+
+# Signed link to FILE with the key from CONFIG, valid for DAYS (-1: never)
+[group('run')]
+link config file days="7": release
+    {{bin}} link --config {{quote(config)}} {{quote(file)}} --expires {{days}}
 
 # Like serve, but rebuild and restart on changes to code or the portal page (needs watchexec)
 [group('run')]
-dev dir *args:
-    watchexec -r -e rs,html,toml -- cargo run -- serve {{quote(dir)}} --bind {{bind}} --token {{token}} {{args}}
+[positional-arguments]
+dev +dirs:
+    watchexec -r -e rs,html,toml -- cargo run -- serve --bind {{bind}} --token {{token}} "$@"
 
 # Show what the gateway makes of FILES (add --json for the full description)
 [group('run')]
 inspect +files:
     cargo run --release -q -- inspect {{files}}
 
-# Dataset id for PATH, relative to the served directory
+# Write the HTTP API as OpenAPI 3.1 to FILE
 [group('run')]
-id path:
-    @{{python}} -c 'import base64, sys; print(base64.urlsafe_b64encode(sys.argv[1].encode()).decode().rstrip("="))' {{quote(path)}}
+openapi file="openapi.json":
+    cargo run --release -q -- openapi > {{quote(file)}}
+    @echo "-> {{file}}"
 
-# Zarr URL for PATH on a running `just serve` / `just dev` (PROFILE: python or browser)
+# Zarr URL of the file at PATH on a running `just serve` / `just dev` (PROFILE: python or browser)
 [group('run')]
 url path profile="python":
-    @echo "http://{{bind}}/z/{{token}}/{{profile}}/$({{just}} id {{quote(path)}})"
+    @{{python}} -c 'import os, sys, urllib.parse as u; p = os.path.abspath(sys.argv[4]); h, _, n = p.rpartition("/"); s, d, e = n.rpartition("."); n = s if d and s and e.lower() in "nc nc4 netcdf cdf h5 hdf5 he5 hdf grib2 grb2 grib grb".split() else n; print(f"http://{sys.argv[1]}/z/{sys.argv[2]}/{sys.argv[3]}" + u.quote(f"{h}/{n}.zarr"))' {{bind}} {{token}} {{profile}} {{quote(path)}}
 
 # Rust unit tests (extra ARGS go to cargo test)
 [group('test')]
@@ -128,8 +141,8 @@ bench file="small.nc" profile="browser" *args: release
         curl -sf "http://127.0.0.1:$port/healthz" >/dev/null && break
         sleep 0.1
     done
-    id=$({{just}} id {{quote(file)}})
-    {{python}} bench/replay.py "http://127.0.0.1:$port/z/bench/{{profile}}/$id" {{args}}
+    store="$(realpath {{bench_dir}}/{{file}})"
+    {{python}} bench/replay.py "http://127.0.0.1:$port/z/bench/{{profile}}${store%.*}.zarr" {{args}}
 
 # Benchmark all bench files with both profiles
 [group('bench')]

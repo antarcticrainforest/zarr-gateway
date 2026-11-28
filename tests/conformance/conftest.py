@@ -6,11 +6,11 @@ The gateway refuses to run as root, so run the suite as a normal user.
 
 from __future__ import annotations
 
-import base64
 import os
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -41,17 +41,31 @@ def fixture_dir(tmp_path_factory) -> Path:
     return out
 
 
+EXTENSIONS = {"nc", "nc4", "netcdf", "cdf", "h5", "hdf5", "he5", "hdf", "grib2", "grb2", "grib", "grb"}
+
+
+def store_path(path: str) -> str:
+    """tas.nc -> tas.zarr; other names get .zarr appended."""
+    head, _, name = path.rpartition("/")
+    stem, dot, ext = name.rpartition(".")
+    if dot and stem and ext.lower() in EXTENSIONS:
+        name = stem
+    return f"{head}/{name}.zarr" if head or path.startswith("/") else f"{name}.zarr"
+
+
 class Gateway:
     def __init__(self, base: str, root: Path):
         self.base = base
         self.root = root
 
-    @staticmethod
-    def dataset_id(relative: str) -> str:
-        return base64.urlsafe_b64encode(relative.encode()).decode().rstrip("=")
+    def url(self, name: str, profile: str = "python", token: str = TOKEN) -> str:
+        """Zarr URL of `name`, relative to the root (or absolute)."""
+        return self.url_for(os.path.join(self.root, name), profile, token)
 
-    def url(self, relative: str, profile: str = "python", token: str = TOKEN) -> str:
-        return f"{self.base}/z/{token}/{profile}/{self.dataset_id(relative)}"
+    def url_for(self, path: str, profile: str = "python", token: str = TOKEN) -> str:
+        """Zarr URL of the file at absolute `path`: the extension replaced by `.zarr`."""
+        return f"{self.base}/z/{token}/{profile}{urllib.parse.quote(store_path(str(path)))}"
+
 
     def get(self, path: str, headers: dict | None = None, method: str = "GET"):
         """Return (status, headers, body) without raising on HTTP errors."""
@@ -67,14 +81,15 @@ class Gateway:
             return e.code, dict(e.headers), e.read()
 
 
-def _start(binary: Path, root: Path, extra: list[str]):
+def _start(binary: Path, roots: list[Path], extra: list[str], env: dict | None = None):
     if os.geteuid() == 0:
         pytest.exit("run the conformance suite as a normal user (the gateway refuses root)", 2)
     proc = subprocess.Popen(
-        [str(binary), "serve", str(root), "--bind", "127.0.0.1:0", *extra],
+        [str(binary), "serve", *map(str, roots), "--bind", "127.0.0.1:0", *extra],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        env=env,
     )
     deadline = time.time() + 30
     base = None
@@ -94,7 +109,7 @@ def _start(binary: Path, root: Path, extra: list[str]):
 
 @pytest.fixture(scope="session")
 def gateway(fixture_dir) -> Gateway:
-    proc, base = _start(gateway_binary(), fixture_dir, ["--token", TOKEN])
+    proc, base = _start(gateway_binary(), [fixture_dir], ["--token", TOKEN])
     yield Gateway(base, fixture_dir)
     proc.terminate()
     proc.wait(timeout=10)

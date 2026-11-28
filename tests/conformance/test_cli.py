@@ -43,3 +43,10 @@ def test_refuses_public_bind_without_token(binary, fixture_dir):
     out = run(binary, "serve", str(fixture_dir), "--bind", "0.0.0.0:0", "--no-token")
     assert out.returncode == 2
     assert "without a token" in out.stderr
+
+
+def test_openapi_command(binary):
+    out = run(binary, "openapi")
+    assert out.returncode == 0
+    spec = json.loads(out.stdout)
+    assert spec["info"]["title"] == "zarr-gateway"

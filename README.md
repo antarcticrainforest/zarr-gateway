@@ -10,18 +10,26 @@ and decoded and re-encoded otherwise. Nothing is copied, indexed in advance
 or stored on the side.
 
 ```console
-$ zarr-gateway serve ~/data
-zarr-gateway 0.1.0 serving /home/me/data
+$ zarr-gateway serve ~/data /work/bb1234
+zarr-gateway 0.1.0
+Serving: /home/me/data
+         /work/bb1234
 Portal:  http://127.0.0.1:8321/?token=3f9c0e…
-Zarr:    http://127.0.0.1:8321/z/3f9c0e…/{python|browser}/{dataset id}
+Zarr:    http://127.0.0.1:8321/z/3f9c0e…/{python|browser}/{absolute path without extension}.zarr
+API:     http://127.0.0.1:8321/docs
 ```
 
-Open the portal, pick a file, copy its URL into gridlook or xarray:
+Any file under the listed directories is a Zarr store at its absolute path
+with its extension replaced by `.zarr` (`run1/tas.nc` → `run1/tas.zarr`).
+Paste that URL into gridlook, or open it in xarray:
 
 ```python
 import xarray as xr
-ds = xr.open_zarr("http://127.0.0.1:8321/z/<token>/python/<id>", consolidated=True, zarr_format=2)
+ds = xr.open_zarr("http://127.0.0.1:8321/z/<token>/python/home/me/data/run1/tas.zarr",
+                  consolidated=True, zarr_format=2)
 ```
+
+The portal does the same for a path you type in and shows the variables.
 
 ## Status
 
@@ -86,17 +94,109 @@ from one message share a single decode through the cache.
 ## URLs
 
 ```text
-GET /?token=…                          portal
-GET /api/datasets?token=…              files under the root
-GET /z/{token}/{profile}/{id}/{key}    Zarr v2 keys; {id} = base64url of the relative path
+GET /?token=…                          portal: path in, Zarr URLs out
+GET /z/{token}/{profile}/{path}.zarr/{key}
+                                       Zarr v2 keys of the file /{path}.nc (or .grib2, .h5, ...)
+GET /s/{link}/{profile}/{name}.zarr/{key}
+                                       the same through a signed link, no token
+POST /api/links?token=…                create a signed link
 GET /healthz
+GET /openapi.json                      this API as OpenAPI 3.1 (also: zarr-gateway openapi)
+GET /docs                              the same, rendered (viewer loaded from jsDelivr)
 ```
 
-The token sits in the path because Zarr clients append keys to the base URL
-and lose query strings. Responses carry `ETag` (from the file identity) and
+`NAME.zarr` stands for `NAME` with one of the known extensions (`.nc`,
+`.nc4`, `.h5`, `.hdf5`, `.grib2`, `.grib`, ...), or for `NAME` itself, so
+files without an extension work too. If several of these exist, e.g.
+`tas.nc` and `tas.grib2`, the gateway answers 409 and the full file name is
+needed: `tas.nc.zarr`. The `.zarr` suffix marks where the file path ends and
+the Zarr key begins; the first segment ending in `.zarr` that names a file
+wins, so directories named `*.zarr` work. The token sits in the path
+because Zarr clients append keys to the base URL and lose query strings. Responses carry `ETag` (from the file identity) and
 `Cache-Control: private`, answer `If-None-Match` with 304, and send CORS
 headers including the private-network preflight Chrome asks for when a
 public site such as gridlook talks to `127.0.0.1`.
+
+## Config file
+
+Everything can also come from a TOML file, `zarr-gateway serve --config
+gateway.toml`. Options given on the command line win, then the config file,
+then the defaults:
+
+| Setting | Command line | Config |
+|---|---|---|
+| directories | `DIR...` | `dirs` |
+| public prefixes | `-p, --public DIR` (repeatable) | `public` |
+| address | `-b, --bind` or `ZARR_GATEWAY_BIND` | `bind` (default `127.0.0.1:8321`) |
+| token | `-t, --token` or `ZARR_GATEWAY_TOKEN`; `--no-token` | `token` (default: random) |
+| config file | `-c, --config` or `ZARR_GATEWAY_CONFIG` | |
+
+`DIR` and `--public` replace the lists from the config rather than adding
+to them. Link settings come from the config only.
+
+```toml
+bind  = "127.0.0.1:8321"
+token = "change-me"                 # leave out to generate one at start
+
+dirs   = ["/work/bb1234", "/pool/data/ERA5"]   # what may be served (with the token)
+public = ["/pool/data/ERA5"]                   # readable by anyone, no token; inside `dirs`
+
+public_url = "https://gateway.example.org"     # base URL printed by `zarr-gateway link`
+
+[links]
+allow_public   = true               # the token holder may create signed links
+default_expiry = 7                  # days, may be fractional; -1 = never
+max_expiry     = 30                 # -1 = no limit
+key_file       = "~/.config/zarr-gateway/link.key"   # created if missing (mode 0600)
+# key          = "…"                # or the key itself, at least 32 characters
+```
+
+Relative paths are relative to the config file. A file holding a secret
+(`token`, `key`, or the key file) must not be accessible by other users;
+the gateway refuses to start otherwise, as ssh does for private keys.
+
+String values may use environment variables: `${NAME}`, or
+`${NAME:-default}` when the variable is unset or empty; `$$` is a literal
+`$`. An unset variable without a default stops the gateway with an error
+naming it. Variables are filled in after the file is parsed, so their
+values cannot add settings.
+
+```toml
+token = "${ZG_TOKEN}"                 # secret from the environment: the file may stay readable
+dirs  = ["/work/${PROJECT:-bb1234}", "${SCRATCH}/output"]
+
+[links]
+max_expiry = "${ZG_MAX_EXPIRY:--1}"   # numbers may come from variables too
+key_file   = "${XDG_CONFIG_HOME:-${HOME}/.config}/zarr-gateway/link.key"
+```
+
+A `token` or `key` made only of variable references keeps the secret out
+of the file, so the file may be readable, e.g. in a deployment repository,
+with the secret coming from a systemd `EnvironmentFile` or a container
+secret. A default written in the file (`${ZG_TOKEN:-...}`) counts as a
+secret in the file.
+
+## Signed links
+
+A signed link opens one file for anyone until it expires, without the
+token: `/s/<payload>.<signature>/<profile>/<file name>.zarr`. The payload
+holds the file's path and the expiry; the signature is HMAC-SHA256 with the
+link key. The gateway keeps no state, so links survive restarts and work on
+every instance that shares the key.
+
+```console
+$ zarr-gateway link --config gateway.toml /work/bb1234/run1/tas.nc --expires 3
+/work/bb1234/run1/tas.nc (valid until 2026-12-01 21:30 UTC)
+  browser: https://gateway.example.org/s/eyJ2Ijox….Xk3q…/browser/tas.zarr
+  python:  https://gateway.example.org/s/eyJ2Ijox….Xk3q…/python/tas.zarr
+```
+
+The portal has a "Create public link" button for the same, backed by
+`POST /api/links`. Every request through a link checks the signature, the
+expiry, `max_expiry`, and that the file is still under `dirs`, so tightening
+the config takes effect for existing links too. A single link cannot be
+revoked early; replacing the key revokes all of them. To share many files
+as one store, aggregate them first and link the result.
 
 ## Local mode safety
 
@@ -104,8 +204,13 @@ public site such as gridlook talks to `127.0.0.1`.
   login nodes other users can reach your loopback ports.
 - `--no-token` is refused unless the address is loopback.
 - The gateway refuses to run as root.
-- Every path is resolved and must stay under the served directory; `..`,
-  absolute paths and symlinks pointing outside are refused.
+- Every path is resolved and must end up under one of the served
+  directories; `..` and symlinks pointing outside are refused. Paths outside
+  get 403 whether they exist or not, so the gateway cannot be used to probe
+  the file system.
+- There is no directory listing: you can only open files whose path you know.
+- Without the token, files outside public prefixes all answer 401, whether
+  they exist or not.
 
 ## Building
 

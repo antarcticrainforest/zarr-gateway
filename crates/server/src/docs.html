@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zarr-gateway API</title>
+</head>
+<body>
+<noscript>This page needs JavaScript. The API description itself is at <a href="openapi.json">/openapi.json</a>.</noscript>
+<div id="app"></div>
+<script type="module">
+  // Renders /openapi.json. The viewer is loaded from jsDelivr; without network
+  // access, read /openapi.json directly or run `zarr-gateway openapi`.
+  import { createApiReference } from "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.69.2/esm.js";
+  createApiReference("#app", { url: "openapi.json" });
+</script>
+</body>
+</html>

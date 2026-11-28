@@ -1,34 +1,43 @@
 //! HTTP server of zarr-gateway, local mode.
 //!
-//! Serves every netCDF/HDF5/GRIB file under one root directory as a Zarr v2
-//! store:
+//! Serves every netCDF/HDF5/GRIB file under a set of allowed directories as a
+//! Zarr v2 store, addressed by its absolute path with the extension replaced
+//! by `.zarr`:
 //!
 //! ```text
-//! GET /                                   portal (needs ?token=...)
-//! GET /api/datasets?token=...             files found under the root
-//! GET /z/{token}/{profile}/{id}/{key}     Zarr v2 keys of one file
-//! GET /healthz
+//! GET  /                                         portal (needs ?token=...)
+//! GET  /z/{token}/{profile}/{path}.zarr/{key}    Zarr v2 keys of one file
+//! GET  /s/{link}/{profile}/{name}.zarr/{key}     the same through a signed link
+//! POST /api/links?token=...                      create a signed link
+//! GET  /healthz
+//! GET /openapi.json                              this API as OpenAPI 3.1
+//! GET /docs                                      the same, rendered
 //! ```
 //!
-//! `{id}` is the file's path relative to the root, base64url-encoded, and
+//! `{path}` is the file's absolute path without the leading slash, e.g.
+//! `/z/T/python/work/bb1234/tas.zarr/.zmetadata` for `/work/bb1234/tas.nc`.
+//! The `.zarr` suffix marks where the file path ends and the Zarr key begins;
+//! `tas.nc.zarr` names the file explicitly when `tas.zarr` is ambiguous.
 //! `{profile}` is `python` or `browser`. The token sits in the path rather
 //! than a query string because Zarr clients append keys to the base URL.
+//! Files under a public prefix need no token (`-` in its place); a signed
+//! link (see [`links`]) opens one file for anyone until it expires.
 
 mod cache;
+pub mod links;
 mod portal;
 
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
-use axum::{Json, Router};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use axum::routing::{get, post};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
@@ -36,49 +45,303 @@ use zarr_gateway_core::Profile;
 use zarr_gateway_core::zarr_v2::encode_chunk;
 
 pub use cache::DatasetCache;
+use links::{Claims, Expiry, LinkKey};
+use utoipa::OpenApi;
+
+/// OpenAPI description of the HTTP API, generated from the handlers below.
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "zarr-gateway",
+        description = "Serves netCDF, HDF5 and GRIB files as Zarr v2 stores, on demand. \
+A file is a store at its absolute path with the extension replaced by `.zarr` \
+(`/work/tas.nc` -> `/work/tas.zarr`); a Zarr client appends the keys \
+(`.zmetadata`, `tas/0.0.0`, ...) to that URL. Local mode: one access token, set in the \
+config or printed by `zarr-gateway serve`. Files under public prefixes need no token, \
+and signed links open single files for anyone until they expire.",
+        license(name = "BSD-3-Clause", identifier = "BSD-3-Clause"),
+    ),
+    paths(zarr_path, link_path, create_link, portal_page, healthz),
+    tags(
+        (name = "zarr", description = "Zarr v2 stores, one per file"),
+        (name = "links", description = "Signed links that open one file for anyone until they expire"),
+        (name = "portal", description = "Pages for people"),
+    )
+)]
+pub struct ApiDoc;
+
+/// The OpenAPI description as pretty-printed JSON.
+pub fn openapi_json() -> String {
+    ApiDoc::openapi()
+        .to_pretty_json()
+        .expect("the OpenAPI description serialises")
+}
+
+const DOCS_PAGE: &str = include_str!("docs.html");
 
 /// Path segment used in place of the token when the server runs without one.
 pub const NO_TOKEN: &str = "-";
 
-/// Most files listed by `/api/datasets`.
-const MAX_LISTED: usize = 10_000;
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Config {
-    /// Directory whose files are served; canonicalised on start.
-    pub root: PathBuf,
+    /// Directories whose files may be served.
+    pub roots: Vec<PathBuf>,
+    /// Prefixes anyone may read without a token; each inside one of `roots`.
+    pub public: Vec<PathBuf>,
     /// Access token; `None` only when bound to loopback.
     pub token: Option<String>,
+    /// Signed links.
+    pub links: LinkSettings,
+}
+
+/// Settings for signed links.
+#[derive(Clone)]
+pub struct LinkSettings {
+    /// Whether the token holder may create links (and whether links work).
+    pub allow_public: bool,
+    /// Used when a link request gives no expiry.
+    pub default_expiry: Expiry,
+    /// No link may live longer; also enforced for links made earlier.
+    pub max_expiry: Expiry,
+    /// HMAC key; required when `allow_public` is set.
+    pub key: Option<Vec<u8>>,
+}
+
+impl Default for LinkSettings {
+    fn default() -> Self {
+        Self {
+            allow_public: false,
+            default_expiry: Expiry::Days(7.0),
+            max_expiry: Expiry::Days(30.0),
+            key: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for LinkSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkSettings")
+            .field("allow_public", &self.allow_public)
+            .field("default_expiry", &self.default_expiry)
+            .field("max_expiry", &self.max_expiry)
+            .field("key", &self.key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+impl LinkSettings {
+    /// Check the settings on their own: expiries consistent, key present
+    /// and long enough when links are on.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.default_expiry.within(self.max_expiry),
+            "links.default_expiry ({}) is longer than links.max_expiry ({})",
+            self.default_expiry,
+            self.max_expiry
+        );
+        if self.allow_public {
+            let key = self
+                .key
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("links.allow_public needs a key"))?;
+            LinkKey::new(key).map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
+    }
+}
+
+/// The URL paths of a signed link: (browser, python). The last segment is
+/// the file's store name (`tas.nc` -> `tas.zarr`), for people and for
+/// clients that look for the suffix.
+pub fn link_urls(link: &str, file: &Path) -> (String, String) {
+    let name = file
+        .file_name()
+        .map(|n| encode_segment(&store_name(&n.to_string_lossy())))
+        .unwrap_or_else(|| "data.zarr".into());
+    let url = |profile: &str| format!("/s/{link}/{profile}/{name}");
+    (url("browser"), url("python"))
+}
+
+/// Percent-encode one URL path segment.
+pub fn encode_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// A directory the gateway may serve from.
+#[derive(Clone, Debug)]
+pub struct Root {
+    /// As given, made absolute with `.` and `..` removed: the form users type.
+    pub given: PathBuf,
+    /// With symlinks resolved: every served file must end up under one of these.
+    pub canonical: PathBuf,
+}
+
+impl Root {
+    pub fn new(dir: &Path) -> anyhow::Result<Self> {
+        let canonical = dir
+            .canonicalize()
+            .map_err(|e| anyhow::anyhow!("cannot open {}: {e}", dir.display()))?;
+        anyhow::ensure!(canonical.is_dir(), "{} is not a directory", dir.display());
+        Ok(Self {
+            given: normalize(&std::path::absolute(dir)?),
+            canonical,
+        })
+    }
+}
+
+/// Remove `.` and `..` from an absolute path without touching the disk.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// File extensions a `NAME.zarr` store name may stand for.
+pub const DATA_EXTENSIONS: &[&str] = &[
+    "nc", "nc4", "netcdf", "cdf", "h5", "hdf5", "he5", "hdf", "grib2", "grb2", "grib", "grb",
+];
+
+/// The name of a file's Zarr store: its name with a known extension
+/// replaced by `.zarr`, or `.zarr` appended to any other name.
+pub fn store_name(file_name: &str) -> String {
+    let stem = file_name
+        .rsplit_once('.')
+        .filter(|(stem, ext)| {
+            !stem.is_empty() && DATA_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+        })
+        .map_or(file_name, |(stem, _)| stem);
+    format!("{stem}.zarr")
+}
+
+/// What a store name resolved to.
+#[derive(Clone, Debug)]
+enum Found {
+    None,
+    One(PathBuf),
+    Several(Vec<String>),
+}
+
+/// Look for the file behind `dir/stem.zarr`: `stem` itself, or `stem` with
+/// one of the known extensions. Several names for the same file (symlinks)
+/// count once.
+fn find_store_file(dir: &Path, stem: &str) -> Found {
+    let names = std::iter::once(stem.to_string())
+        .chain(DATA_EXTENSIONS.iter().map(|ext| format!("{stem}.{ext}")));
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for name in names {
+        // A cheap stat first; most candidates do not exist.
+        let candidate = dir.join(&name);
+        if !std::fs::metadata(&candidate).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let Ok(full) = candidate.canonicalize() else {
+            continue;
+        };
+        if !files.iter().any(|(_, f)| *f == full) {
+            files.push((name, full));
+        }
+    }
+    match files.len() {
+        0 => Found::None,
+        1 => Found::One(files.remove(0).1),
+        _ => Found::Several(files.into_iter().map(|(name, _)| name).collect()),
+    }
+}
+
+/// How long a store name stays resolved before the file system is asked
+/// again; the same window as for reopening changed files.
+const STORE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct Links {
+    key: Option<LinkKey>,
+    default_expiry: Expiry,
+    max_expiry: Expiry,
 }
 
 struct AppState {
-    root: PathBuf,
+    roots: Vec<Root>,
+    public: Vec<Root>,
     token: Option<String>,
+    links: Links,
     cache: DatasetCache,
+    /// Store path in the URL -> file, for a few seconds.
+    stores: moka::sync::Cache<String, Found>,
+}
+
+fn store_cache() -> moka::sync::Cache<String, Found> {
+    moka::sync::Cache::builder()
+        .max_capacity(10_000)
+        .time_to_live(STORE_TTL)
+        .build()
 }
 
 /// Build the router for `config`.
 pub fn router(config: Config) -> anyhow::Result<Router> {
-    let root = config.root.canonicalize()?;
-    anyhow::ensure!(root.is_dir(), "{} is not a directory", root.display());
+    anyhow::ensure!(!config.roots.is_empty(), "no directory to serve");
+    let roots = config
+        .roots
+        .iter()
+        .map(|d| Root::new(d))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut public = Vec::new();
+    for prefix in &config.public {
+        let prefix = Root::new(prefix)?;
+        anyhow::ensure!(
+            roots
+                .iter()
+                .any(|r| prefix.canonical.starts_with(&r.canonical)),
+            "public prefix {} is not inside a served directory",
+            prefix.given.display()
+        );
+        public.push(prefix);
+    }
+    config.links.validate()?;
+    let key = match (config.links.allow_public, config.links.key) {
+        (true, Some(key)) => Some(LinkKey::new(key).map_err(anyhow::Error::msg)?),
+        _ => None,
+    };
     let state = Arc::new(AppState {
-        root,
+        roots,
+        public,
         token: config.token,
+        links: Links {
+            key,
+            default_expiry: config.links.default_expiry,
+            max_expiry: config.links.max_expiry,
+        },
         cache: DatasetCache::default(),
+        stores: store_cache(),
     });
     let cors = CorsLayer::new()
         .allow_origin(Any)
-        .allow_methods([Method::GET, Method::HEAD, Method::OPTIONS])
+        .allow_methods([Method::GET, Method::HEAD, Method::OPTIONS, Method::POST])
         .allow_headers(Any)
         .allow_private_network(true)
         .expose_headers([header::ETAG, header::CONTENT_LENGTH]);
     Ok(Router::new()
         .route("/", get(portal_page))
-        .route("/healthz", get(|| async { "ok" }))
-        .route("/api/datasets", get(list_datasets))
-        .route("/z/{token}/{profile}/{id}", get(zarr_root))
-        .route("/z/{token}/{profile}/{id}/", get(zarr_root))
-        .route("/z/{token}/{profile}/{id}/{*key}", get(zarr_key))
+        .route("/healthz", get(healthz))
+        .route("/openapi.json", get(openapi))
+        .route("/docs", get(|| async { Html(DOCS_PAGE) }))
+        .route("/z/{token}/{profile}/{*path}", get(zarr_path))
+        .route("/s/{link}/{profile}/{*rest}", get(link_path))
+        .route("/api/links", post(create_link))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state))
@@ -96,11 +359,6 @@ pub async fn serve(config: Config, listener: tokio::net::TcpListener) -> anyhow:
     })
     .await?;
     Ok(())
-}
-
-/// Encode a path relative to the root as a dataset id.
-pub fn dataset_id(relative: &Path) -> String {
-    URL_SAFE_NO_PAD.encode(relative.to_string_lossy().as_bytes())
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -121,35 +379,166 @@ impl AppState {
         }
     }
 
-    /// Map a dataset id to a file under the root, refusing anything that
-    /// leaves it (`..`, absolute paths, symlinks pointing outside).
-    fn resolve(&self, id: &str) -> Result<PathBuf, (StatusCode, String)> {
-        let not_found = || (StatusCode::NOT_FOUND, "no such dataset".to_string());
-        let bytes = URL_SAFE_NO_PAD.decode(id).map_err(|_| not_found())?;
-        let relative = String::from_utf8(bytes).map_err(|_| not_found())?;
-        let relative = Path::new(&relative);
-        if relative.as_os_str().is_empty()
-            || relative
-                .components()
-                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    /// Split the URL path after the profile into a served file and a Zarr
+    /// key: `work/run1/tas.zarr/tas/0.0.0` is the file `/work/run1/tas.nc`
+    /// (or `tas.grib2`, `tas.h5`, ...) and the key `tas/0.0.0`.
+    ///
+    /// A store segment `NAME.zarr` stands for `NAME` with one of the known
+    /// extensions, or for `NAME` itself, which covers files without an
+    /// extension and the explicit form `tas.nc.zarr`. If more than one of
+    /// those files exists the name is ambiguous (409) and the explicit form
+    /// is needed. The first segment ending in `.zarr` that names a file
+    /// wins, so directories called `*.zarr` work. Everything that does not
+    /// end up under an allowed directory (`..`, symlinks pointing outside)
+    /// is refused with 403, whether it exists or not, so the gateway cannot
+    /// be used to probe for files elsewhere.
+    fn resolve(&self, path: &str) -> Result<(PathBuf, String), (StatusCode, String)> {
+        let forbidden = || {
+            (
+                StatusCode::FORBIDDEN,
+                "path is not under a served directory".to_string(),
+            )
+        };
+        let path = path.strip_suffix('/').unwrap_or(path);
+        let segments: Vec<&str> = path.split('/').collect();
+        if segments
+            .iter()
+            .any(|s| s.is_empty() || *s == "." || *s == "..")
         {
-            return Err((StatusCode::FORBIDDEN, "path outside the served root".into()));
+            return Err(forbidden());
         }
-        let full = self
-            .root
-            .join(relative)
+        let mut named = false;
+        let mut inside = false;
+        for (i, segment) in segments.iter().enumerate() {
+            let Some(stem) = segment.strip_suffix(".zarr").filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            named = true;
+            let mut dir = PathBuf::from("/");
+            dir.extend(&segments[..i]);
+            if !self.lexically_inside(&dir.join(stem)) {
+                continue;
+            }
+            inside = true;
+            let store = segments[..=i].join("/");
+            let found = self.stores.get_with(store, || find_store_file(&dir, stem));
+            match found {
+                Found::None => continue,
+                Found::One(full) => {
+                    if !self.roots.iter().any(|r| full.starts_with(&r.canonical)) {
+                        return Err(forbidden());
+                    }
+                    return Ok((full, segments[i + 1..].join("/")));
+                }
+                Found::Several(names) => {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!(
+                            "{segment} could be any of {}; use the full file name, e.g. {}.zarr",
+                            names.join(", "),
+                            names[0]
+                        ),
+                    ));
+                }
+            }
+        }
+        if !named {
+            Err((
+                StatusCode::NOT_FOUND,
+                "expected /z/{token}/{profile}/{absolute path without extension}.zarr/{key}"
+                    .to_string(),
+            ))
+        } else if inside {
+            Err((StatusCode::NOT_FOUND, "no such file".to_string()))
+        } else {
+            Err(forbidden())
+        }
+    }
+
+    fn lexically_inside(&self, path: &Path) -> bool {
+        self.roots
+            .iter()
+            .any(|r| path.starts_with(&r.given) || path.starts_with(&r.canonical))
+    }
+
+    /// Whether a URL path (after the profile) points under a public prefix,
+    /// judged from the text alone.
+    fn lexically_public(&self, url_path: &str) -> bool {
+        let path = Path::new("/").join(url_path);
+        self.public
+            .iter()
+            .any(|r| path.starts_with(&r.given) || path.starts_with(&r.canonical))
+    }
+
+    /// Whether a resolved file lies under a public prefix.
+    fn is_public(&self, file: &Path) -> bool {
+        self.public.iter().any(|r| file.starts_with(&r.canonical))
+    }
+
+    /// Resolve an absolute file path and check it is a file under a served
+    /// directory.
+    fn check_file(&self, path: &Path) -> Result<PathBuf, (StatusCode, String)> {
+        if !path.is_absolute() || !self.lexically_inside(&normalize(path)) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "path is not under a served directory".into(),
+            ));
+        }
+        let full = path
             .canonicalize()
-            .map_err(|_| not_found())?;
-        if !full.starts_with(&self.root) {
-            return Err((StatusCode::FORBIDDEN, "path outside the served root".into()));
-        }
-        if !full.is_file() {
-            return Err(not_found());
+            .ok()
+            .filter(|f| f.is_file())
+            .ok_or((StatusCode::NOT_FOUND, "no such file".to_string()))?;
+        if !self.roots.iter().any(|r| full.starts_with(&r.canonical)) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "path is not under a served directory".into(),
+            ));
         }
         Ok(full)
     }
+
+    /// The link key, if links are enabled.
+    fn link_key(&self) -> Result<&LinkKey, (StatusCode, String)> {
+        self.links.key.as_ref().ok_or((
+            StatusCode::FORBIDDEN,
+            "links are disabled on this gateway".into(),
+        ))
+    }
 }
 
+/// Liveness check.
+#[utoipa::path(
+    get,
+    path = "/healthz",
+    tag = "portal",
+    responses((status = 200, description = "The server is up", body = String, example = "ok"))
+)]
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+async fn openapi() -> Response {
+    static JSON: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let body = JSON.get_or_init(openapi_json).clone();
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+/// Portal: type a file's path, get its Zarr URLs and a list of its variables.
+#[utoipa::path(
+    get,
+    path = "/",
+    tag = "portal",
+    params(
+        ("token" = Option<String>, Query,
+         description = "Access token as printed by `zarr-gateway serve`; `-` when started with `--no-token`"),
+        ("path" = Option<String>, Query, description = "Absolute path of a file to open right away"),
+    ),
+    responses(
+        (status = 200, description = "Portal page", content_type = "text/html", body = String),
+        (status = 401, description = "Missing or wrong token"),
+    )
+)]
 async fn portal_page(
     State(state): State<Arc<AppState>>,
     Query(query): Query<std::collections::HashMap<String, String>>,
@@ -161,76 +550,292 @@ async fn portal_page(
         )
             .into_response();
     }
-    Html(portal::PAGE).into_response()
+    let links = json!({
+        "enabled": state.links.key.is_some(),
+        "default": state.links.default_expiry.as_days(),
+        "max": state.links.max_expiry.as_days(),
+    });
+    Html(portal::page(&state.roots, &state.public, &links)).into_response()
 }
 
-async fn list_datasets(
+/// A Zarr v2 key of one file: metadata as JSON, chunks as bytes.
+///
+/// Supports `HEAD` and `If-None-Match`. The `ETag` changes when the file
+/// changes (device, inode, size, mtime), and metadata is re-read then.
+#[utoipa::path(
+    get,
+    path = "/z/{token}/{profile}/{path}",
+    tag = "zarr",
+    params(
+        ("token" = String, Path,
+         description = "Access token; `-` when the server runs with `--no-token` or for files \
+under a public prefix"),
+        ("profile" = String, Path, example = "python",
+         description = "`python`: chunks are passed through untouched where Zarr can decode them \
+(shuffle, big-endian kept). `browser`: little-endian and zlib only, for gridlook and zarr.js."),
+        ("path" = String, Path, example = "work/bb1234/run1/tas.zarr/.zmetadata",
+         description = "The file's absolute path without the leading slash, with its extension \
+(`.nc`, `.grib2`, `.h5`, ...) replaced by `.zarr`, then \
+optionally `/` and a Zarr v2 key: `.zmetadata`, `.zgroup`, `.zattrs`, `{array}/.zarray`, \
+`{array}/.zattrs` or a chunk `{array}/{i}.{j}...`. Without a key, `.zmetadata` is returned. \
+This parameter spans several path segments."),
+    ),
+    responses(
+        (status = 200, description = "A metadata document (`application/json`) or a chunk \
+(`application/octet-stream`, encoded as the array's `.zarray` says)",
+         headers(
+             ("ETag" = String, description = "Changes when the file changes"),
+             ("Cache-Control" = String, description = "`private`, or `public` under a public \
+prefix; 60 s for metadata, 600 s for chunks"),
+         ),
+         content(
+             (serde_json::Value = "application/json"),
+             (String = "application/octet-stream"),
+         )),
+        (status = 304, description = "Unchanged since the `If-None-Match` ETag"),
+        (status = 401, description = "Missing or wrong token. Files under a public prefix need \
+none; without the token, every other failure is reported as 401."),
+        (status = 403, description = "The path is not under a served directory. Also returned \
+when such a file does not exist, so files outside cannot be probed."),
+        (status = 404, description = "No such file, profile or key, or no `.zarr` in the path. \
+For a chunk: never written, which Zarr clients read as the fill value."),
+        (status = 409, description = "`NAME.zarr` matches several files (e.g. `tas.nc` and \
+`tas.grib2`); use the full file name, `tas.nc.zarr`"),
+        (status = 422, description = "Not a netCDF, HDF5 or GRIB file, or it cannot be parsed"),
+        (status = 500, description = "Reading or decoding the chunk failed"),
+    )
+)]
+async fn zarr_path(
     State(state): State<Arc<AppState>>,
-    Query(query): Query<std::collections::HashMap<String, String>>,
-) -> Response {
-    if !state.token_ok(query.get("token").map(String::as_str)) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let root = state.root.clone();
-    let listing = tokio::task::spawn_blocking(move || {
-        let mut out = Vec::new();
-        let mut truncated = false;
-        for entry in walkdir::WalkDir::new(&root)
-            .follow_links(false)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-        {
-            if out.len() >= MAX_LISTED {
-                truncated = true;
-                break;
-            }
-            let Ok(Some(format)) = zarr_gateway_formats::sniff(entry.path()) else {
-                continue;
-            };
-            let relative = entry.path().strip_prefix(&root).unwrap_or(entry.path());
-            out.push(json!({
-                "id": dataset_id(relative),
-                "path": relative.to_string_lossy(),
-                "format": format.as_str(),
-                "size": entry.metadata().map(|m| m.len()).unwrap_or(0),
-            }));
-        }
-        json!({"root": root.to_string_lossy(), "datasets": out, "truncated": truncated})
-    })
-    .await;
-    match listing {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    }
-}
-
-async fn zarr_root(
-    State(state): State<Arc<AppState>>,
-    UrlPath((token, profile, id)): UrlPath<(String, String, String)>,
+    UrlPath((token, profile, path)): UrlPath<(String, String, String)>,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    zarr(
+    let Ok(profile) = profile.parse::<Profile>() else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "profile must be 'python' or 'browser'",
+        );
+    };
+    let authed = state.token_ok(Some(&token));
+    let (file, key) = match state.resolve(&path) {
+        Ok(found) => found,
+        // Without the token, only public prefixes say why a path failed;
+        // everything else is a plain 401, so nothing can be probed.
+        Err((status, msg)) if authed || state.lexically_public(&path) => {
+            return error(status, msg);
+        }
+        Err(_) => return unauthorized(),
+    };
+    let access = if state.is_public(&file) {
+        Access::Public
+    } else if authed {
+        Access::Private
+    } else {
+        return unauthorized();
+    };
+    serve_key(state, profile, file, key, access, method, headers).await
+}
+
+/// A Zarr v2 key of a file, opened through a signed link.
+///
+/// Works like `/z/...` without a token. The link names the file; the last
+/// path segment before the key is the file's store name (`tas.zarr`), for people
+/// and clients that look for the suffix, and is not checked.
+#[utoipa::path(
+    get,
+    path = "/s/{link}/{profile}/{path}",
+    tag = "links",
+    params(
+        ("link" = String, Path, description = "Signed link as returned by `POST /api/links` \
+or `zarr-gateway link`"),
+        ("profile" = String, Path, example = "browser", description = "`python` or `browser`, as for `/z/`"),
+        ("path" = String, Path, example = "tas.zarr/.zmetadata",
+         description = "`{name}.zarr`, then optionally `/` and a Zarr v2 key"),
+    ),
+    responses(
+        (status = 200, description = "Metadata (JSON) or chunk (bytes), as for `/z/`; \
+`Cache-Control: public`, never beyond the link's expiry"),
+        (status = 304, description = "Unchanged since the `If-None-Match` ETag"),
+        (status = 403, description = "Invalid link, links disabled, or the file is no longer \
+under a served directory"),
+        (status = 404, description = "The file is gone, or no such key"),
+        (status = 410, description = "The link has expired, or outlives the gateway's maximum expiry"),
+    )
+)]
+async fn link_path(
+    State(state): State<Arc<AppState>>,
+    UrlPath((link, profile, rest)): UrlPath<(String, String, String)>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(profile) = profile.parse::<Profile>() else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "profile must be 'python' or 'browser'",
+        );
+    };
+    let claims = match state.link_key() {
+        Ok(key) => match key.verify(&link) {
+            Ok(claims) => claims,
+            Err(_) => return error(StatusCode::FORBIDDEN, "invalid link"),
+        },
+        Err((status, msg)) => return error(status, msg),
+    };
+    if claims.expired(links::now()) {
+        return error(StatusCode::GONE, "this link has expired");
+    }
+    if !claims.lifetime_within(state.links.max_expiry) {
+        return error(
+            StatusCode::GONE,
+            "this link outlives the gateway's maximum expiry",
+        );
+    }
+    let rest = rest.strip_suffix('/').unwrap_or(&rest);
+    let (name, key) = rest.split_once('/').unwrap_or((rest, ""));
+    if !name.ends_with(".zarr") {
+        return error(
+            StatusCode::NOT_FOUND,
+            "expected /s/{link}/{profile}/{name}.zarr/{key}",
+        );
+    }
+    let file = match state.check_file(Path::new(&claims.p)) {
+        Ok(file) => file,
+        Err((status, msg)) => return error(status, format!("linked file: {msg}")),
+    };
+    let access = Access::Link { expires: claims.e };
+    serve_key(
         state,
-        token,
         profile,
-        id,
-        ".zmetadata".to_string(),
+        file,
+        key.to_string(),
+        access,
         method,
         headers,
     )
     .await
 }
 
-async fn zarr_key(
+#[derive(Deserialize, utoipa::ToSchema)]
+struct LinkRequest {
+    /// Absolute path of the file.
+    #[schema(example = "/work/bb1234/run1/tas.nc")]
+    path: String,
+    /// Days the link stays valid; `-1` for never. Default: the gateway's
+    /// `links.default_expiry`.
+    #[serde(default)]
+    #[schema(example = 7.0)]
+    expires: Option<f64>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct LinkResponse {
+    /// The signed link.
+    link: String,
+    /// URL path for gridlook and zarr.js.
+    browser: String,
+    /// URL path for xarray and zarr-python.
+    python: String,
+    /// When the link expires, seconds since the Unix epoch; absent if never.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at: Option<u64>,
+}
+
+/// Create a signed link that opens one file for anyone until it expires.
+///
+/// Needs the token, and `links.allow_public` in the gateway's config.
+#[utoipa::path(
+    post,
+    path = "/api/links",
+    tag = "links",
+    params(("token" = String, Query, description = "Access token; `-` when started with `--no-token`")),
+    request_body = LinkRequest,
+    responses(
+        (status = 200, description = "The link; URL paths are relative to the gateway", body = LinkResponse),
+        (status = 400, description = "Bad expiry, or longer than `links.max_expiry`"),
+        (status = 401, description = "Missing or wrong token"),
+        (status = 403, description = "Links are disabled, or the path is not under a served directory"),
+        (status = 404, description = "No such file"),
+        (status = 422, description = "Not a netCDF, HDF5 or GRIB file, or it cannot be parsed"),
+    )
+)]
+async fn create_link(
     State(state): State<Arc<AppState>>,
-    UrlPath((token, profile, id, key)): UrlPath<(String, String, String, String)>,
-    method: Method,
-    headers: HeaderMap,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    axum::Json(request): axum::Json<LinkRequest>,
 ) -> Response {
-    zarr(state, token, profile, id, key, method, headers).await
+    if !state.token_ok(query.get("token").map(String::as_str)) {
+        return unauthorized();
+    }
+    let key = match state.link_key() {
+        Ok(key) => key,
+        Err((status, msg)) => return error(status, msg),
+    };
+    let expiry = match request.expires.map(Expiry::from_days) {
+        None => state.links.default_expiry,
+        Some(Ok(e)) => e,
+        Some(Err(msg)) => return error(StatusCode::BAD_REQUEST, msg),
+    };
+    if !expiry.within(state.links.max_expiry) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "expiry {expiry} is longer than this gateway allows ({})",
+                state.links.max_expiry
+            ),
+        );
+    }
+    let file = match state.check_file(Path::new(&request.path)) {
+        Ok(file) => file,
+        Err((status, msg)) => return error(status, msg),
+    };
+    // Only link files the gateway can actually serve.
+    let state2 = state.clone();
+    let file2 = file.clone();
+    match tokio::task::spawn_blocking(move || state2.cache.get(&file2).map(|_| ())).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+    let claims = Claims::new(&file, links::now(), expiry);
+    let link = key.sign(&claims);
+    let (browser, python) = link_urls(&link, &file);
+    axum::Json(LinkResponse {
+        link,
+        browser,
+        python,
+        expires_at: claims.e,
+    })
+    .into_response()
+}
+
+/// Who may read a response, which decides its `Cache-Control`.
+#[derive(Clone, Copy)]
+enum Access {
+    /// Needed the token.
+    Private,
+    /// Under a public prefix.
+    Public,
+    /// Through a signed link; caches must not keep it past the expiry.
+    Link { expires: Option<u64> },
+}
+
+impl Access {
+    fn cache_control(self, is_chunk: bool) -> String {
+        let max_age: u64 = if is_chunk { 600 } else { 60 };
+        match self {
+            Self::Private => format!("private, max-age={max_age}"),
+            Self::Public => format!("public, max-age={max_age}"),
+            Self::Link { expires } => {
+                let left = expires.map_or(max_age, |e| e.saturating_sub(links::now()));
+                format!("public, max-age={}", max_age.min(left))
+            }
+        }
+    }
+}
+
+fn unauthorized() -> Response {
+    error(StatusCode::UNAUTHORIZED, "missing or wrong token")
 }
 
 /// A served body: bytes, content type, ETag, and whether it is a chunk.
@@ -247,27 +852,20 @@ fn error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, msg.into()).into_response()
 }
 
-async fn zarr(
+/// Serve `key` of the dataset in `path`; an empty key is `.zmetadata`.
+async fn serve_key(
     state: Arc<AppState>,
-    token: String,
-    profile: String,
-    id: String,
+    profile: Profile,
+    path: PathBuf,
     key: String,
+    access: Access,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    if !state.token_ok(Some(&token)) {
-        return error(StatusCode::UNAUTHORIZED, "missing or wrong token");
-    }
-    let Ok(profile) = profile.parse::<Profile>() else {
-        return error(
-            StatusCode::NOT_FOUND,
-            "profile must be 'python' or 'browser'",
-        );
-    };
-    let path = match state.resolve(&id) {
-        Ok(p) => p,
-        Err((status, msg)) => return error(status, msg),
+    let key = if key.is_empty() {
+        ".zmetadata".to_string()
+    } else {
+        key
     };
     let state2 = state.clone();
     let result = tokio::task::spawn_blocking(move || -> Lookup {
@@ -337,11 +935,7 @@ async fn zarr(
             .body(Body::empty())
             .unwrap();
     }
-    let cache_control = if is_chunk {
-        "private, max-age=600"
-    } else {
-        "private, max-age=60"
-    };
+    let cache_control = access.cache_control(is_chunk);
     let len = body.len();
     let mut response = if method == Method::HEAD {
         Response::new(Body::empty())
@@ -350,10 +944,9 @@ async fn zarr(
     };
     let h = response.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(cache_control),
-    );
+    if let Ok(v) = HeaderValue::from_str(&cache_control) {
+        h.insert(header::CACHE_CONTROL, v);
+    }
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     if let Ok(v) = HeaderValue::from_str(&etag) {
         h.insert(header::ETAG, v);
@@ -406,56 +999,229 @@ pub fn describe(dataset: &zarr_gateway_core::Dataset) -> Value {
 mod tests {
     use super::*;
 
-    fn state(root: &Path, token: Option<&str>) -> AppState {
+    fn state(roots: &[&Path], token: Option<&str>) -> AppState {
         AppState {
-            root: root.canonicalize().unwrap(),
+            roots: roots.iter().map(|r| Root::new(r).unwrap()).collect(),
+            public: Vec::new(),
             token: token.map(str::to_string),
+            links: Links {
+                key: None,
+                default_expiry: Expiry::Days(7.0),
+                max_expiry: Expiry::Days(30.0),
+            },
             cache: DatasetCache::default(),
+            stores: store_cache(),
         }
     }
 
     #[test]
     fn tokens() {
         let dir = tempfile::tempdir().unwrap();
-        let with = state(dir.path(), Some("secret"));
+        let with = state(&[dir.path()], Some("secret"));
         assert!(with.token_ok(Some("secret")));
         assert!(!with.token_ok(Some("secreT")));
         assert!(!with.token_ok(Some(NO_TOKEN)));
         assert!(!with.token_ok(None));
-        let without = state(dir.path(), None);
+        let without = state(&[dir.path()], None);
         assert!(without.token_ok(Some(NO_TOKEN)));
         assert!(!without.token_ok(Some("anything")));
     }
 
+    /// URL path for `file` (absolute), as the portal builds it.
+    fn url(file: &Path, key: &str) -> String {
+        let p = file.to_str().unwrap().trim_start_matches('/');
+        if key.is_empty() {
+            format!("{p}.zarr")
+        } else {
+            format!("{p}.zarr/{key}")
+        }
+    }
+
     #[test]
-    fn resolve_stays_inside_root() {
+    fn resolve_stays_inside_allowed_directories() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("root");
-        std::fs::create_dir_all(root.join("sub")).unwrap();
-        std::fs::write(root.join("sub/a.nc"), b"CDF\x01").unwrap();
-        std::fs::write(dir.path().join("outside.nc"), b"CDF\x01").unwrap();
-        std::os::unix::fs::symlink(dir.path().join("outside.nc"), root.join("link.nc")).unwrap();
-        let s = state(&root, None);
-        let id = |p: &str| dataset_id(Path::new(p));
-        assert!(s.resolve(&id("sub/a.nc")).is_ok());
-        assert!(s.resolve(&id("./sub/a.nc")).is_ok());
+        let base = dir.path().canonicalize().unwrap();
+        let (a, b) = (base.join("a"), base.join("b"));
+        std::fs::create_dir_all(a.join("sub")).unwrap();
+        std::fs::create_dir_all(b.join("run.zarr")).unwrap();
+        std::fs::write(a.join("sub/x.nc"), b"CDF\x01").unwrap();
+        std::fs::write(b.join("run.zarr/y.nc"), b"CDF\x01").unwrap();
+        std::fs::write(base.join("outside.nc"), b"CDF\x01").unwrap();
+        std::os::unix::fs::symlink(base.join("outside.nc"), a.join("link.nc")).unwrap();
+        let s = state(&[&a, &b], None);
+        let status = |p: &str| s.resolve(p).unwrap_err().0;
+
+        let (file, key) = s.resolve(&url(&a.join("sub/x.nc"), "tas/0.0")).unwrap();
+        assert_eq!((file, key.as_str()), (a.join("sub/x.nc"), "tas/0.0"));
+        let (file, key) = s.resolve(&url(&b.join("run.zarr/y.nc"), "")).unwrap();
+        assert_eq!((file, key.as_str()), (b.join("run.zarr/y.nc"), ""));
+        assert!(s.resolve(&(url(&a.join("sub/x.nc"), "") + "/")).is_ok());
+
+        let forbidden = StatusCode::FORBIDDEN;
+        assert_eq!(status(&url(&base.join("outside.nc"), "")), forbidden);
+        assert_eq!(status(&url(&base.join("missing.nc"), "")), forbidden);
+        assert_eq!(status(&url(&a.join("link.nc"), "")), forbidden);
+        assert_eq!(status(&url(&a.join("../outside.nc"), "")), forbidden);
+        assert_eq!(status("etc/passwd.zarr"), forbidden);
         assert_eq!(
-            s.resolve(&id("../outside.nc")).unwrap_err().0,
-            StatusCode::FORBIDDEN
+            status(&url(&a.join("sub/x.nc"), "").replace("/sub/", "//sub/")),
+            forbidden
         );
+
         assert_eq!(
-            s.resolve(&id("/etc/passwd")).unwrap_err().0,
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            s.resolve(&id("link.nc")).unwrap_err().0,
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(s.resolve(&id("sub")).unwrap_err().0, StatusCode::NOT_FOUND);
-        assert_eq!(
-            s.resolve(&id("missing.nc")).unwrap_err().0,
+            status(&url(&a.join("missing.nc"), "")),
             StatusCode::NOT_FOUND
         );
-        assert_eq!(s.resolve("%%%").unwrap_err().0, StatusCode::NOT_FOUND);
+        assert_eq!(status(&url(&a.join("sub"), "")), StatusCode::NOT_FOUND);
+        // No `.zarr` anywhere: not a dataset URL at all.
+        assert_eq!(
+            status(&a.join("sub/x.nc").to_str().unwrap()[1..]),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn roots_accept_the_given_and_the_resolved_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("x.nc"), b"CDF\x01").unwrap();
+        let alias = dir.path().canonicalize().unwrap().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let s = state(&[&alias], None);
+        assert_eq!(
+            s.resolve(&url(&alias.join("x.nc"), "")).unwrap().0,
+            real.join("x.nc")
+        );
+        assert_eq!(
+            s.resolve(&url(&real.join("x.nc"), "")).unwrap().0,
+            real.join("x.nc")
+        );
+    }
+
+    #[test]
+    fn public_prefixes_and_checked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(base.join("pub")).unwrap();
+        std::fs::write(base.join("pub/p.nc"), b"CDF\x01").unwrap();
+        std::fs::write(base.join("x.nc"), b"CDF\x01").unwrap();
+        let mut s = state(&[&base], Some("t"));
+        s.public = vec![Root::new(&base.join("pub")).unwrap()];
+        assert!(s.is_public(&base.join("pub/p.nc")));
+        assert!(!s.is_public(&base.join("x.nc")));
+        assert!(s.lexically_public(&url(&base.join("pub/missing.nc"), "")));
+        assert!(!s.lexically_public(&url(&base.join("x.nc"), "")));
+        assert_eq!(s.check_file(&base.join("x.nc")).unwrap(), base.join("x.nc"));
+        assert_eq!(
+            s.check_file(Path::new("/etc/hostname")).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            s.check_file(Path::new("x.nc")).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            s.check_file(&base.join("nope.nc")).unwrap_err().0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn public_prefix_must_be_inside_a_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let config = |public: &Path| Config {
+            roots: vec![a.clone()],
+            public: vec![public.to_path_buf()],
+            ..Config::default()
+        };
+        assert!(router(config(&a)).is_ok());
+        let err = router(config(&b)).unwrap_err().to_string();
+        assert!(err.contains("not inside a served directory"), "{err}");
+    }
+
+    #[test]
+    fn links_need_a_long_enough_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = |key: Option<Vec<u8>>| Config {
+            roots: vec![dir.path().to_path_buf()],
+            links: LinkSettings {
+                allow_public: true,
+                key,
+                ..LinkSettings::default()
+            },
+            ..Config::default()
+        };
+        assert!(router(config(None)).is_err());
+        assert!(router(config(Some(vec![1; 8]))).is_err());
+        assert!(router(config(Some(vec![1; 32]))).is_ok());
+    }
+
+    #[test]
+    fn link_urls_end_in_zarr() {
+        let (browser, python) = link_urls("L.S", Path::new("/w/a b.nc"));
+        assert_eq!(browser, "/s/L.S/browser/a%20b.zarr");
+        assert_eq!(python, "/s/L.S/python/a%20b.zarr");
+    }
+
+    #[test]
+    fn store_names_replace_known_extensions() {
+        assert_eq!(store_name("tas.nc"), "tas.zarr");
+        assert_eq!(store_name("ICMGGa1.grib2"), "ICMGGa1.zarr");
+        assert_eq!(store_name("x.H5"), "x.zarr");
+        assert_eq!(store_name("run.2020.nc4"), "run.2020.zarr");
+        assert_eq!(store_name("ICMGG+000000"), "ICMGG+000000.zarr");
+        assert_eq!(store_name("data.bin"), "data.bin.zarr");
+        assert_eq!(store_name(".nc"), ".nc.zarr");
+    }
+
+    #[test]
+    fn store_names_resolve_to_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        for name in [
+            "tas.nc",
+            "pr.grib2",
+            "ICMGG+000000",
+            "both.nc",
+            "both.grib2",
+            "odd.bin",
+        ] {
+            std::fs::write(base.join(name), b"CDF\x01").unwrap();
+        }
+        std::os::unix::fs::symlink(base.join("tas.nc"), base.join("tas.nc4")).unwrap();
+        let s = state(&[&base], None);
+        let at = |name: &str| format!("{}/{name}/x/0.0", &base.to_str().unwrap()[1..]);
+        let file = |name: &str| s.resolve(&at(name));
+
+        assert_eq!(
+            file("tas.zarr").unwrap(),
+            (base.join("tas.nc"), "x/0.0".into())
+        );
+        assert_eq!(file("pr.zarr").unwrap().0, base.join("pr.grib2"));
+        assert_eq!(
+            file("ICMGG+000000.zarr").unwrap().0,
+            base.join("ICMGG+000000")
+        );
+        // The explicit form still works, and is the way out of ambiguity.
+        assert_eq!(file("tas.nc.zarr").unwrap().0, base.join("tas.nc"));
+        assert_eq!(file("odd.bin.zarr").unwrap().0, base.join("odd.bin"));
+        let (status, msg) = file("both.zarr").unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            msg.contains("both.nc") && msg.contains("both.grib2"),
+            "{msg}"
+        );
+        assert_eq!(file("both.grib2.zarr").unwrap().0, base.join("both.grib2"));
+        assert_eq!(file("missing.zarr").unwrap_err().0, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn normalize_is_lexical() {
+        assert_eq!(normalize(Path::new("/a/./b/../c")), PathBuf::from("/a/c"));
+        assert_eq!(normalize(Path::new("/../a")), PathBuf::from("/a"));
     }
 }

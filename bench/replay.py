@@ -10,7 +10,7 @@ Usage:
   python replay.py URL [--steps 4] [--connections 6] [--json]
 
 URL is a dataset's Zarr URL as printed by the portal, e.g.
-http://127.0.0.1:8321/z/<token>/browser/<id>
+http://127.0.0.1:8321/z/<token>/browser/home/me/data/tas.zarr
 """
 
 from __future__ import annotations

@@ -1,7 +1,9 @@
 //! `zarr-gateway`: serve netCDF, HDF5 and GRIB files as Zarr, on demand.
 
+mod config;
+
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::Context;
@@ -17,20 +19,63 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Serve every supported file under DIR (local mode).
+    /// Serve the supported files under one or more directories (local mode).
+    ///
+    /// A file is requested by its absolute path with the extension replaced
+    /// by `.zarr`, e.g. /work/run1/tas.nc as
+    /// http://HOST/z/TOKEN/{python|browser}/work/run1/tas.zarr
+    ///
+    /// Settings come from the config file, if given; options and DIR
+    /// arguments given here take precedence.
     Serve {
-        /// Directory to serve.
-        dir: PathBuf,
-        /// Address to listen on. Port 0 picks a free port.
-        #[arg(long, default_value = "127.0.0.1:8321", env = "ZARR_GATEWAY_BIND")]
-        bind: SocketAddr,
-        /// Access token (default: a random one is generated).
-        #[arg(long, env = "ZARR_GATEWAY_TOKEN", conflicts_with = "no_token")]
+        /// Directories whose files may be served (replace `dirs` from the config).
+        #[arg(value_name = "DIR")]
+        dirs: Vec<PathBuf>,
+        /// TOML config file: token, directories, public prefixes, links.
+        #[arg(long, short, env = "ZARR_GATEWAY_CONFIG")]
+        config: Option<PathBuf>,
+        /// Prefix anyone may read without a token; repeat for several. Each must
+        /// lie inside a served directory (replace `public` from the config).
+        #[arg(long, short = 'p', value_name = "DIR")]
+        public: Vec<PathBuf>,
+        /// Address to listen on [default: 127.0.0.1:8321]. Port 0 picks a free port.
+        #[arg(long, short = 'b', env = "ZARR_GATEWAY_BIND")]
+        bind: Option<SocketAddr>,
+        /// Access token (default: from the config, else a random one).
+        #[arg(
+            long,
+            short = 't',
+            env = "ZARR_GATEWAY_TOKEN",
+            conflicts_with = "no_token"
+        )]
         token: Option<String>,
         /// Run without a token. Only allowed on a loopback address.
         #[arg(long)]
         no_token: bool,
     },
+    /// Create signed links that open single files for anyone until they expire.
+    ///
+    /// Signs with the key from the config; no running server is needed. The
+    /// gateway must run with the same config for the links to work.
+    Link {
+        /// Files to link.
+        #[arg(required = true, value_name = "FILE")]
+        files: Vec<PathBuf>,
+        /// TOML config file with `dirs` and a `[links]` section.
+        #[arg(long, short, env = "ZARR_GATEWAY_CONFIG")]
+        config: PathBuf,
+        /// Days the link stays valid; -1 for never [default: links.default_expiry].
+        #[arg(long, allow_negative_numbers = true)]
+        expires: Option<f64>,
+        /// Base URL of the gateway [default: public_url from the config, else http://BIND].
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the HTTP API as an OpenAPI 3.1 document (JSON).
+    Openapi,
     /// Show how files map to Zarr arrays and chunks.
     Inspect {
         /// Files to inspect.
@@ -53,11 +98,24 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Serve {
-            dir,
+            dirs,
+            config,
+            public,
             bind,
             token,
             no_token,
-        } => serve(dir, bind, token, no_token),
+        } => serve(dirs, config, public, bind, token, no_token),
+        Command::Link {
+            files,
+            config,
+            expires,
+            base_url,
+            json,
+        } => link(&files, &config, expires, base_url, json),
+        Command::Openapi => {
+            println!("{}", zarr_gateway_server::openapi_json());
+            Ok(())
+        }
         Command::Inspect { files, json } => inspect(&files, json),
     };
     match result {
@@ -69,15 +127,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// 128 random bits from the kernel's CSPRNG, hex-encoded.
-fn random_token() -> anyhow::Result<String> {
-    use std::io::Read;
-    let mut buf = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .context("reading /dev/urandom")?;
-    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
-}
+const DEFAULT_BIND: &str = "127.0.0.1:8321";
 
 /// Startup guardrails for local mode. Refusing to start beats a warning in a
 /// log nobody reads.
@@ -98,20 +148,45 @@ fn check_guardrails(bind: &SocketAddr, token: &Option<String>) -> anyhow::Result
 }
 
 fn serve(
-    dir: PathBuf,
-    bind: SocketAddr,
+    dirs: Vec<PathBuf>,
+    config_path: Option<PathBuf>,
+    public: Vec<PathBuf>,
+    bind: Option<SocketAddr>,
     token: Option<String>,
     no_token: bool,
 ) -> anyhow::Result<()> {
-    let token = match (no_token, token) {
+    let config = match &config_path {
+        Some(path) => config::Config::load(path)?,
+        None => config::Config::default(),
+    };
+    let bind = bind
+        .or(config.bind)
+        .unwrap_or_else(|| DEFAULT_BIND.parse().unwrap());
+    let token = match (no_token, token.or(config.token.clone())) {
         (true, _) => None,
         (false, Some(t)) => Some(t),
-        (false, None) => Some(random_token()?),
+        (false, None) => Some(config::random_hex(16)?),
     };
     check_guardrails(&bind, &token)?;
-    let root = dir
-        .canonicalize()
-        .with_context(|| format!("cannot open {}", dir.display()))?;
+    let dirs = if dirs.is_empty() { config.dirs } else { dirs };
+    anyhow::ensure!(
+        !dirs.is_empty(),
+        "no directory to serve: give DIR arguments or `dirs` in a --config file"
+    );
+    let roots = dirs
+        .iter()
+        .map(|d| zarr_gateway_server::Root::new(d))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let public = if public.is_empty() {
+        config.public
+    } else {
+        public
+    };
+    let public = public
+        .iter()
+        .map(|d| zarr_gateway_server::Root::new(d))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let links = config.links.settings()?;
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async move {
         let listener = tokio::net::TcpListener::bind(bind)
@@ -126,20 +201,121 @@ fn serve(
         let url_token = token
             .clone()
             .unwrap_or_else(|| zarr_gateway_server::NO_TOKEN.into());
-        println!(
-            "zarr-gateway {} serving {}",
-            env!("CARGO_PKG_VERSION"),
-            root.display()
-        );
+        println!("zarr-gateway {}", env!("CARGO_PKG_VERSION"));
+        for (i, root) in roots.iter().enumerate() {
+            let label = if i == 0 { "Serving:" } else { "" };
+            println!("{label:<9}{}", root.given.display());
+        }
+        for (i, prefix) in public.iter().enumerate() {
+            let label = if i == 0 { "Public:" } else { "" };
+            println!("{label:<9}{}", prefix.given.display());
+        }
+        if links.allow_public {
+            println!(
+                "Links:   on, valid for {} by default, at most {}",
+                links.default_expiry, links.max_expiry
+            );
+        }
         println!("Portal:  http://{host}:{}/?token={url_token}", addr.port());
         println!(
-            "Zarr:    http://{host}:{}/z/{url_token}/{{python|browser}}/{{dataset id}}",
+            "Zarr:    http://{host}:{}/z/{url_token}/{{python|browser}}/{{absolute path without extension}}.zarr",
             addr.port()
         );
+        println!("API:     http://{host}:{}/docs", addr.port());
         use std::io::Write;
         std::io::stdout().flush()?;
-        zarr_gateway_server::serve(zarr_gateway_server::Config { root, token }, listener).await
+        let config = zarr_gateway_server::Config {
+            roots: roots.into_iter().map(|r| r.given).collect(),
+            public: public.into_iter().map(|r| r.given).collect(),
+            token,
+            links,
+        };
+        zarr_gateway_server::serve(config, listener).await
     })
+}
+
+fn link(
+    files: &[PathBuf],
+    config_path: &Path,
+    expires: Option<f64>,
+    base_url: Option<String>,
+    as_json: bool,
+) -> anyhow::Result<()> {
+    use zarr_gateway_server::links::{self, Claims, Expiry, LinkKey};
+
+    let config = config::Config::load(config_path)?;
+    anyhow::ensure!(
+        config.links.allow_public,
+        "links are off: set `allow_public = true` in the [links] section of {}",
+        config_path.display()
+    );
+    let settings = config.links.settings()?;
+    let key = LinkKey::new(settings.key.clone().expect("checked by settings()"))
+        .map_err(anyhow::Error::msg)?;
+    let expiry = match expires {
+        Some(days) => Expiry::from_days(days).map_err(anyhow::Error::msg)?,
+        None => settings.default_expiry,
+    };
+    anyhow::ensure!(
+        expiry.within(settings.max_expiry),
+        "--expires {expiry} is longer than links.max_expiry ({})",
+        settings.max_expiry
+    );
+    let roots = config
+        .dirs
+        .iter()
+        .map(|d| zarr_gateway_server::Root::new(d))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let base = base_url.or(config.public_url.clone()).unwrap_or_else(|| {
+        format!(
+            "http://{}",
+            config
+                .bind
+                .map_or(DEFAULT_BIND.to_string(), |b| b.to_string())
+        )
+    });
+    let base = base.trim_end_matches('/');
+
+    let now = links::now();
+    let mut made = Vec::new();
+    for file in files {
+        let full = file
+            .canonicalize()
+            .with_context(|| format!("cannot open {}", file.display()))?;
+        anyhow::ensure!(full.is_file(), "{} is not a file", file.display());
+        anyhow::ensure!(
+            roots.iter().any(|r| full.starts_with(&r.canonical)),
+            "{} is not under a directory in `dirs` of {}",
+            file.display(),
+            config_path.display()
+        );
+        zarr_gateway_formats::open(&full).with_context(|| format!("{}", file.display()))?;
+        let claims = Claims::new(&full, now, expiry);
+        let link = key.sign(&claims);
+        let (browser, python) = zarr_gateway_server::link_urls(&link, &full);
+        made.push(serde_json::json!({
+            "file": full.to_string_lossy(),
+            "browser": format!("{base}{browser}"),
+            "python": format!("{base}{python}"),
+            "expires_at": claims.e,
+        }));
+    }
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&made)?);
+        return Ok(());
+    }
+    for m in &made {
+        let until = match m["expires_at"].as_i64() {
+            Some(e) => chrono::DateTime::from_timestamp(e, 0)
+                .map(|t| format!("valid until {}", t.format("%Y-%m-%d %H:%M UTC")))
+                .unwrap_or_default(),
+            None => "never expires".into(),
+        };
+        println!("{} ({until})", m["file"].as_str().unwrap_or_default());
+        println!("  browser: {}", m["browser"].as_str().unwrap_or_default());
+        println!("  python:  {}", m["python"].as_str().unwrap_or_default());
+    }
+    Ok(())
 }
 
 fn inspect(files: &[PathBuf], as_json: bool) -> anyhow::Result<()> {
@@ -236,4 +412,50 @@ fn print_table(path: &std::path::Path, dataset: &zarr_gateway_core::Dataset) {
         println!("  warning: {w}");
     }
     println!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_options() {
+        let cli = Cli::try_parse_from([
+            "zarr-gateway",
+            "serve",
+            "/a",
+            "/b",
+            "-p",
+            "/a/pub",
+            "-p",
+            "/b/pub",
+            "-b",
+            "127.0.0.1:9000",
+            "-t",
+            "secret",
+            "-c",
+            "gw.toml",
+        ])
+        .unwrap();
+        let Command::Serve {
+            dirs,
+            config,
+            public,
+            bind,
+            token,
+            no_token,
+        } = cli.command
+        else {
+            panic!("not serve");
+        };
+        assert_eq!(dirs, [PathBuf::from("/a"), PathBuf::from("/b")]);
+        assert_eq!(public, [PathBuf::from("/a/pub"), PathBuf::from("/b/pub")]);
+        assert_eq!(bind.unwrap().port(), 9000);
+        assert_eq!(token.as_deref(), Some("secret"));
+        assert_eq!(config, Some(PathBuf::from("gw.toml")));
+        assert!(!no_token);
+        assert!(
+            Cli::try_parse_from(["zarr-gateway", "serve", "/a", "-t", "x", "--no-token"]).is_err()
+        );
+    }
 }

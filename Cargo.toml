@@ -15,11 +15,12 @@ zarr-gateway-formats = { path = "crates/formats", version = "0.1.0" }
 zarr-gateway-server = { path = "crates/server", version = "0.1.0" }
 
 anyhow = "1"
+base64 = "0.23"
 axum = "0.8"
-base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 clap = { version = "4", features = ["derive", "env"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+hmac = "0.13"
 grib = { version = "0.21", default-features = false, features = [
     "jpeg2000-unpack-with-hayro",
     "png-unpack-with-png-crate",
@@ -33,13 +34,15 @@ moka = { version = "0.12", features = ["sync"] }
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
 tempfile = "3"
 thiserror = "2"
+toml = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-walkdir = "2"
+utoipa = "6"
 
 [profile.release]
 lto = "thin"

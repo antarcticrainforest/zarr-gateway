@@ -1,0 +1,87 @@
+# ---------------------------------------------------------------------------
+# zarr-gateway: shared config (a node others can reach, behind nginx)
+#
+# Secrets come from the environment, so this file holds none and can live
+# in a deployment repository, readable by everyone. Put the secrets into a
+# file only the service user can read, e.g. /etc/zarr-gateway/env (mode 600):
+#
+#   ZG_TOKEN=<output of: openssl rand -hex 32>
+#
+# and start the gateway with it, e.g. from a systemd unit:
+#
+#   [Service]
+#   User=zarrgw                                  # never root: it refuses
+#   EnvironmentFile=/etc/zarr-gateway/env
+#   Environment=ZARR_GATEWAY_LOG=info            # log level: warn (default), info, debug
+#   ExecStart=/usr/local/bin/zarr-gateway serve --config /etc/zarr-gateway/gateway.toml
+#
+# nginx:  location / { proxy_pass http://127.0.0.1:8321; }
+#         (no path after the port, so nginx passes URLs on unchanged)
+#
+# Check the result with:  curl -s http://127.0.0.1:8321/healthz   ->  ok
+# API description:        https://<your host>/docs
+# ---------------------------------------------------------------------------
+
+# Listen on loopback and let nginx (same host) terminate TLS and forward
+# to it. To listen on the network directly use the node's address instead,
+# e.g. "10.50.1.12:8321"; that is refused without a token.
+bind = "127.0.0.1:8321"
+
+# Access token: full read access to everything in `dirs` for whoever has it.
+# From the environment, so it is not in this file. Generate one with
+#   openssl rand -hex 32
+# Leaving `token` out entirely would create a new random token at every
+# start, which breaks every URL handed out before.
+token = "${ZG_TOKEN}"
+
+# Directories whose files may be served. Only files the service user can
+# read are served, whatever is listed here. Symlinks leading outside these
+# directories are refused.
+dirs = [
+    "/work/bb1234",
+    "/pool/data/ERA5",
+    "/scratch/b/b380001/shared-output",
+]
+
+# Prefixes anyone may read without the token. Each must lie inside one of
+# `dirs`. Use for data that is public anyway; responses may be cached by
+# browsers and proxies (Cache-Control: public).
+public = [
+    "/pool/data/ERA5",
+]
+
+# The address users reach the gateway at. `zarr-gateway link` builds the
+# URLs it prints from it.
+public_url = "https://${ZG_HOST:-zarr.example.org}"
+
+[links]
+# Signed links open one file for anyone until they expire, without the
+# token. The token holder creates them with `zarr-gateway link` or the
+# portal's "Create public link" button. false: none are made or accepted.
+allow_public = true
+
+# Lifetimes in days; fractions allowed (0.25 = 6 hours); -1 = never.
+# max_expiry is checked on every request, so lowering it later also cuts
+# off links made under the old limit. Prefer a finite maximum here: a link
+# cannot be revoked on its own, only all at once by replacing the key.
+default_expiry = 7
+max_expiry = 30
+
+# The signing key. Whoever has it can create links to any file in `dirs`,
+# so treat it like a password.
+#
+# What it looks like: any string of at least 32 characters. Best is 32
+# random bytes written as 64 hex characters (9f2c4e7a…e8f5a1d7). Create it
+# yourself with
+#   openssl rand -hex 32 > /etc/zarr-gateway/link.key
+#   chmod 600 /etc/zarr-gateway/link.key
+#   chown zarrgw /etc/zarr-gateway/link.key
+# If the file is missing, the gateway creates one (mode 600) on first
+# start, provided the service user may write to that directory.
+#
+# Every gateway instance that should accept the same links needs the same
+# key. To revoke all links at once, replace the key and restart.
+#
+# Give either `key_file` or `key`, not both:
+key_file = "/etc/zarr-gateway/link.key"
+# key = "${ZG_LINK_KEY}"            # e.g. from the same EnvironmentFile
