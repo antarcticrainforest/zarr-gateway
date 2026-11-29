@@ -56,6 +56,10 @@ enum Command {
         /// [default: from the config, else lz4].
         #[arg(long, value_name = "zlib|lz4|zstd")]
         python_codec: Option<zarr_gateway_core::Codec>,
+        /// Uncompressed data for python clients: compress it with the python
+        /// codec, or send it as stored [default: from the config, else compress].
+        #[arg(long, value_name = "compress|pass-through")]
+        python_raw: Option<zarr_gateway_core::RawPolicy>,
     },
     /// Create signed links that open single files for anyone until they expire.
     ///
@@ -91,6 +95,9 @@ enum Command {
         /// Compressor when chunks are re-encoded for python clients.
         #[arg(long, value_name = "zlib|lz4|zstd", default_value = "lz4")]
         python_codec: zarr_gateway_core::Codec,
+        /// Uncompressed data for python clients.
+        #[arg(long, value_name = "compress|pass-through", default_value = "compress")]
+        python_raw: zarr_gateway_core::RawPolicy,
     },
 }
 
@@ -112,7 +119,19 @@ fn main() -> ExitCode {
             token,
             no_token,
             python_codec,
-        } => serve(dirs, config, public, bind, token, no_token, python_codec),
+            python_raw,
+        } => serve(
+            dirs,
+            config,
+            public,
+            ServeOptions {
+                bind,
+                token,
+                no_token,
+                python_codec,
+                python_raw,
+            },
+        ),
         Command::Link {
             files,
             config,
@@ -128,11 +147,13 @@ fn main() -> ExitCode {
             files,
             json,
             python_codec,
+            python_raw,
         } => inspect(
             &files,
             json,
             &zarr_gateway_core::EncodingOptions {
                 python: python_codec,
+                python_raw,
             },
         ),
     };
@@ -165,15 +186,28 @@ fn check_guardrails(bind: &SocketAddr, token: &Option<String>) -> anyhow::Result
     Ok(())
 }
 
-fn serve(
-    dirs: Vec<PathBuf>,
-    config_path: Option<PathBuf>,
-    public: Vec<PathBuf>,
+/// Options of `serve` that override the config file.
+struct ServeOptions {
     bind: Option<SocketAddr>,
     token: Option<String>,
     no_token: bool,
     python_codec: Option<zarr_gateway_core::Codec>,
+    python_raw: Option<zarr_gateway_core::RawPolicy>,
+}
+
+fn serve(
+    dirs: Vec<PathBuf>,
+    config_path: Option<PathBuf>,
+    public: Vec<PathBuf>,
+    options: ServeOptions,
 ) -> anyhow::Result<()> {
+    let ServeOptions {
+        bind,
+        token,
+        no_token,
+        python_codec,
+        python_raw,
+    } = options;
     let config = match &config_path {
         Some(path) => config::Config::load(path)?,
         None => config::Config::default(),
@@ -210,6 +244,10 @@ fn serve(
         python: match python_codec {
             Some(codec) => codec,
             None => config.encoding.python()?,
+        },
+        python_raw: match python_raw {
+            Some(policy) => policy,
+            None => config.encoding.python_raw()?,
         },
     };
     let runtime = tokio::runtime::Runtime::new()?;
@@ -412,6 +450,9 @@ fn print_table(
             let plan = p.plan(a, encoding);
             match plan.mode {
                 zarr_gateway_core::Mode::PassThrough => "pass-through".to_string(),
+                zarr_gateway_core::Mode::Compress => {
+                    format!("compress to {}", plan.encoding.describe())
+                }
                 zarr_gateway_core::Mode::Transcode => {
                     format!("transcode to {}", plan.encoding.describe())
                 }
@@ -479,11 +520,13 @@ mod tests {
             token,
             no_token,
             python_codec,
+            python_raw,
         } = cli.command
         else {
             panic!("not serve");
         };
         assert_eq!(python_codec, None);
+        assert_eq!(python_raw, None);
         assert_eq!(dirs, [PathBuf::from("/a"), PathBuf::from("/b")]);
         assert_eq!(public, [PathBuf::from("/a/pub"), PathBuf::from("/b/pub")]);
         assert_eq!(bind.unwrap().port(), 9000);

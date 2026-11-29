@@ -29,6 +29,8 @@ def test_inspect_table(binary, fixture_dir):
     out = run(binary, "inspect", str(fixture_dir / "nc3_classic.nc"))
     assert out.returncode == 0
     assert "netcdf3-classic" in out.stdout
+    assert "compress to shuffle(4)+lz4" in out.stdout
+    out = run(binary, "inspect", "--python-raw", "pass-through", str(fixture_dir / "nc3_classic.nc"))
     assert "pass-through" in out.stdout
 
 

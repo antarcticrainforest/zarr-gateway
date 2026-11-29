@@ -19,4 +19,4 @@ pub use dtype::{ByteOrder, DType, Kind};
 pub use error::{Error, Result};
 pub use fill::FillValue;
 pub use model::{Array, ArraySource, Chunk, Dataset};
-pub use zarr_v2::{EncodingOptions, Mode, Profile, ServedArray, ZarrView};
+pub use zarr_v2::{EncodingOptions, Mode, Profile, RawPolicy, ServedArray, ZarrView};

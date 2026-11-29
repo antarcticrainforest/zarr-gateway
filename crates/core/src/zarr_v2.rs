@@ -11,13 +11,56 @@ use crate::dtype::{ByteOrder, DType, Kind, byteswap_in_place};
 use crate::error::{Error, Result};
 use crate::model::{Array, Chunk, Dataset};
 
-/// How chunks are encoded when they cannot be passed through.
+/// How chunks are encoded when they are not passed through as stored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct EncodingOptions {
     /// Compressor for the python profile; zarr-python and xarray read all
     /// of them through numcodecs. The browser profile always uses zlib,
     /// which every Zarr reader in browsers supports.
     pub python: Codec,
+    /// What the python profile does with uncompressed data.
+    pub python_raw: RawPolicy,
+}
+
+/// What to do with data stored without compression (netCDF3, contiguous or
+/// unfiltered HDF5) for python clients.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RawPolicy {
+    /// Shuffle and compress with the python codec: fewer bytes on the wire
+    /// for about a millisecond of LZ4 per MB on the server.
+    #[default]
+    Compress,
+    /// Send the bytes as stored, byte order included: fastest when client
+    /// and gateway share a fast network.
+    PassThrough,
+}
+
+impl RawPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RawPolicy::Compress => "compress",
+            RawPolicy::PassThrough => "pass-through",
+        }
+    }
+}
+
+impl fmt::Display for RawPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RawPolicy {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "compress" => Ok(RawPolicy::Compress),
+            "pass-through" | "passthrough" => Ok(RawPolicy::PassThrough),
+            other => Err(Error::other(format!(
+                "unknown raw policy {other:?}; use compress or pass-through"
+            ))),
+        }
+    }
 }
 
 /// What kind of client a link is meant for.
@@ -46,6 +89,16 @@ impl Profile {
         let native = array.source.native_encoding();
         match self {
             Profile::Python => match native {
+                // Uncompressed: compressed on the way out, byte order kept.
+                Some(encoding)
+                    if encoding.is_raw() && options.python_raw == RawPolicy::Compress =>
+                {
+                    ServedArray {
+                        encoding: options.python.encoding(shuffle_size(&array.dtype)),
+                        dtype: array.dtype,
+                        mode: Mode::Compress,
+                    }
+                }
                 Some(encoding) => ServedArray {
                     encoding,
                     dtype: array.dtype,
@@ -106,10 +159,14 @@ impl FromStr for Profile {
     }
 }
 
-/// Whether chunks are passed through or decoded and re-encoded.
+/// Whether chunks are passed through, compressed, or decoded and re-encoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
+    /// Stored bytes, untouched.
     PassThrough,
+    /// Stored uncompressed; compressed on the way out.
+    Compress,
+    /// Decoded and re-encoded.
     Transcode,
 }
 
@@ -117,6 +174,7 @@ impl Mode {
     pub fn as_str(&self) -> &'static str {
         match self {
             Mode::PassThrough => "pass-through",
+            Mode::Compress => "compress",
             Mode::Transcode => "transcode",
         }
     }
@@ -271,7 +329,11 @@ mod tests {
     #[test]
     fn python_passes_big_endian_through() {
         let a = array();
-        let plan = Profile::Python.plan(&a, &EncodingOptions::default());
+        let options = EncodingOptions {
+            python_raw: RawPolicy::PassThrough,
+            ..EncodingOptions::default()
+        };
+        let plan = Profile::Python.plan(&a, &options);
         assert_eq!(plan.mode, Mode::PassThrough);
         assert_eq!(plan.dtype.zarr_v2(), ">f4");
         let bytes = encode_chunk(&a, &plan, &[0]).unwrap().unwrap();
@@ -282,6 +344,28 @@ mod tests {
                 .flat_map(|v| v.to_be_bytes())
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn python_compresses_raw_data_by_default_keeping_byte_order() {
+        let a = array();
+        let plan = Profile::Python.plan(&a, &EncodingOptions::default());
+        assert_eq!(plan.mode, Mode::Compress);
+        assert_eq!(plan.dtype.zarr_v2(), ">f4");
+        assert_eq!(plan.encoding, Codec::Lz4.encoding(Some(4)));
+        let bytes = encode_chunk(&a, &plan, &[0]).unwrap().unwrap();
+        assert_eq!(
+            plan.encoding.decode(bytes).unwrap(),
+            [1.5f32, -2.0]
+                .iter()
+                .flat_map(|v| v.to_be_bytes())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            "passthrough".parse::<RawPolicy>().unwrap(),
+            RawPolicy::PassThrough
+        );
+        assert!("gzip".parse::<RawPolicy>().is_err());
     }
 
     #[test]
@@ -342,12 +426,16 @@ mod tests {
         a.dtype = DType::new(Kind::Float, 4, ByteOrder::Little);
         a.source = Arc::new(Opaque);
         for codec in Codec::ALL {
-            let plan = Profile::Python.plan(&a, &EncodingOptions { python: codec });
+            let options = EncodingOptions {
+                python: codec,
+                ..EncodingOptions::default()
+            };
+            let plan = Profile::Python.plan(&a, &options);
             assert_eq!(plan.encoding, codec.encoding(Some(4)));
             let bytes = encode_chunk(&a, &plan, &[0]).unwrap().unwrap();
             assert_eq!(plan.encoding.decode(bytes).unwrap().len(), 8);
             // The browser profile ignores the setting.
-            let browser = Profile::Browser.plan(&a, &EncodingOptions { python: codec });
+            let browser = Profile::Browser.plan(&a, &options);
             assert_eq!(browser.encoding, Codec::Zlib.encoding(None));
         }
     }

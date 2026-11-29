@@ -63,9 +63,20 @@ pub struct Config {
 pub struct EncodingSection {
     /// Compressor for python clients: "zlib", "lz4" (default) or "zstd".
     pub python: Option<String>,
+    /// Uncompressed data for python clients: "compress" (default) or "pass-through".
+    pub python_raw: Option<String>,
 }
 
 impl EncodingSection {
+    pub fn python_raw(&self) -> anyhow::Result<zarr_gateway_core::RawPolicy> {
+        match &self.python_raw {
+            None => Ok(zarr_gateway_core::RawPolicy::default()),
+            Some(name) => name
+                .parse()
+                .map_err(|e| anyhow::anyhow!("encoding.python_raw: {e}")),
+        }
+    }
+
     pub fn python(&self) -> anyhow::Result<zarr_gateway_core::Codec> {
         match &self.python {
             None => Ok(zarr_gateway_core::Codec::default()),
@@ -589,6 +600,27 @@ mod tests {
         let default = write(dir.path(), "b.toml", "dirs = [\"/x\"]\n", 0o644);
         let python = Config::load(&default).unwrap().encoding.python().unwrap();
         assert_eq!(python, zarr_gateway_core::Codec::Lz4);
+        let policy = Config::load(&default)
+            .unwrap()
+            .encoding
+            .python_raw()
+            .unwrap();
+        assert_eq!(policy, zarr_gateway_core::RawPolicy::Compress);
+        let raw = write(
+            dir.path(),
+            "r.toml",
+            "[encoding]\npython_raw = \"pass-through\"\n",
+            0o644,
+        );
+        let policy = Config::load(&raw).unwrap().encoding.python_raw().unwrap();
+        assert_eq!(policy, zarr_gateway_core::RawPolicy::PassThrough);
+        let wrong = write(
+            dir.path(),
+            "w.toml",
+            "[encoding]\npython_raw = \"zip\"\n",
+            0o644,
+        );
+        assert!(Config::load(&wrong).unwrap().encoding.python_raw().is_err());
         let bad = write(
             dir.path(),
             "c.toml",

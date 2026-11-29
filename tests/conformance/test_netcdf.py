@@ -120,4 +120,5 @@ def test_contiguous_data_is_split_into_chunks(gateway, fixture_dir):
 
     zarray = json.loads(body)
     assert zarray["chunks"][0] < zarray["shape"][0]
-    assert zarray["compressor"] is None  # raw bytes passed straight through
+    # Stored uncompressed: compressed on the way out by default.
+    assert zarray["compressor"]["id"] == "lz4"

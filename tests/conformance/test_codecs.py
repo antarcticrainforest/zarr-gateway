@@ -47,3 +47,28 @@ def test_browser_profile_stays_zlib(by_codec):
     meta = json.loads(gw.get(gw.url("grib_multi.grib2", "browser") + "/.zmetadata")[2])["metadata"]
     assert meta["t/.zarray"]["compressor"]["id"] == "zlib"
     assert meta["t/.zarray"]["filters"] is None
+
+
+@pytest.fixture(scope="module")
+def raw_pass_through(fixture_dir):
+    proc, url = _start(gateway_binary(), [fixture_dir],
+                       ["--token", TOKEN, "--python-raw", "pass-through"])
+    yield Gateway(url, fixture_dir)
+    proc.terminate()
+    proc.wait(timeout=10)
+
+
+@pytest.mark.parametrize("name", ["nc3_classic.nc", "nc4_contiguous.nc"])
+def test_raw_data_compressed_or_passed_through(by_codec, raw_pass_through, name):
+    compressed, raw = by_codec["lz4"], raw_pass_through
+    meta_c = json.loads(compressed.get(compressed.url(name) + "/.zmetadata")[2])["metadata"]
+    meta_r = json.loads(raw.get(raw.url(name) + "/.zmetadata")[2])["metadata"]
+    arrays = [k for k, v in meta_r.items() if k.endswith("/.zarray") and v["compressor"] is None]
+    assert arrays, "fixture has no uncompressed arrays"
+    for key in arrays:
+        assert meta_c[key]["compressor"]["id"] == "lz4"
+        # Byte order is kept either way (netCDF3 is big-endian).
+        assert meta_c[key]["dtype"] == meta_r[key]["dtype"]
+    a = xr.open_zarr(compressed.url(name), consolidated=True, zarr_format=2).load()
+    b = xr.open_zarr(raw.url(name), consolidated=True, zarr_format=2).load()
+    xr.testing.assert_identical(a, b)

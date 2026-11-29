@@ -47,3 +47,7 @@ max_expiry = -1
 # signs without the server) matches the running gateway. Any string of at
 # least 32 characters works; for dev a readable one is fine.
 key = "dev-only-link-key-0123456789abcdef"
+
+[encoding]
+python = "lz4"
+python_raw = "compress"

@@ -64,10 +64,15 @@ global lock. GRIB values are decoded by the pure-Rust
 - `python`: zarr-python and xarray understand shuffle and big-endian data, so
   everything with a Zarr equivalent is passed through untouched (HDF5
   shuffle+deflate becomes `filters: [shuffle]`, `compressor: zlib`; netCDF3
-  stays raw big-endian). Everything else, such as GRIB, is re-encoded as
-  shuffle + LZ4, which numcodecs decodes several times faster than zlib.
-  `[encoding] python = "zlib" | "lz4" | "zstd"` in the config, or
+  keeps its big-endian byte order). Everything else, such as GRIB, is
+  re-encoded as shuffle + LZ4, which numcodecs decodes several times faster
+  than zlib. `[encoding] python = "zlib" | "lz4" | "zstd"` in the config, or
   `--python-codec`, picks the codec; zstd gives somewhat smaller chunks.
+  Data stored uncompressed (netCDF3, contiguous HDF5) is shuffled and
+  compressed with the same codec on the way out, typically 2-10x fewer
+  bytes; `python_raw = "pass-through"` (or `--python-raw pass-through`)
+  sends it as stored instead, which is faster on loopback and on HPC
+  networks above a few Gbit/s.
 - `browser`: zlib only, little-endian, and raw data compressed, because
   browsers are usually bandwidth-bound and zlib is what every browser Zarr
   reader supports.
@@ -135,6 +140,7 @@ then the defaults:
 | token | `-t, --token` or `ZARR_GATEWAY_TOKEN`; `--no-token` | `token` (default: random) |
 | config file | `-c, --config` or `ZARR_GATEWAY_CONFIG` | |
 | python codec | `--python-codec` | `[encoding] python` (default `lz4`) |
+| uncompressed data, python | `--python-raw` | `[encoding] python_raw` (default `compress`) |
 
 `DIR` and `--public` replace the lists from the config rather than adding
 to them. Link settings come from the config only.
@@ -156,7 +162,8 @@ key_file       = "~/.config/zarr-gateway/link.key"   # created if missing (mode 
 # key          = "…"                # or the key itself, at least 32 characters
 
 [encoding]
-python = "lz4"                      # re-encoding for python clients: zlib, lz4 or zstd
+python     = "lz4"                  # re-encoding for python clients: zlib, lz4 or zstd
+python_raw = "compress"             # uncompressed data: compress, or pass-through as stored
 ```
 
 Relative paths are relative to the config file. A file holding a secret
