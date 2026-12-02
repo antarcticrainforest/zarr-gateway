@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zarr-gateway demo</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+<script>
+  // The theme before the first paint: the saved choice, else the system's.
+  // data-theme is also what the metadata view follows.
+  (() => {
+    let theme = null;
+    try { theme = localStorage.getItem("zg-demo-theme"); } catch {}
+    if (theme !== "light" && theme !== "dark") {
+      theme = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+    }
+    document.documentElement.dataset.theme = theme;
+  })();
+</script>
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="./">
+    <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+      <rect width="32" height="32" rx="7" class="mark-tile"/>
+      <g class="mark-cells">
+        <rect x="7" y="7" width="5" height="5" rx="1"/><rect x="13.5" y="7" width="5" height="5" rx="1" class="on"/><rect x="20" y="7" width="5" height="5" rx="1"/>
+        <rect x="7" y="13.5" width="5" height="5" rx="1" class="on"/><rect x="13.5" y="13.5" width="5" height="5" rx="1"/><rect x="20" y="13.5" width="5" height="5" rx="1" class="on"/>
+        <rect x="7" y="20" width="5" height="5" rx="1"/><rect x="13.5" y="20" width="5" height="5" rx="1" class="on"/><rect x="20" y="20" width="5" height="5" rx="1"/>
+      </g>
+    </svg>
+    <span>zarr-gateway</span>
+  </a>
+  <span class="poc">proof of concept</span>
+  <button type="button" class="ghost theme" id="theme" aria-label="Switch between light and dark">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z"/></svg>
+  </button>
+</header>
+
+<main>
+  <section class="intro">
+    <h1>Any file on disk, as a Zarr store</h1>
+    <p>Type the path of a netCDF, HDF5 or GRIB file. The gateway reads it where it
+      lies and serves it as Zarr on demand: nothing is converted, copied or
+      registered first.</p>
+  </section>
+
+  <form id="open" class="open" autocomplete="off">
+    <label for="path">File on disk</label>
+    <div class="field">
+      <input id="path" name="path" type="text" placeholder="/work/bb1234/run1/tas.nc"
+             spellcheck="false" autocapitalize="off" required>
+      <button type="submit" class="primary" id="go">Get Zarr URL</button>
+    </div>
+    <div class="dirs" id="dirs" hidden></div>
+  </form>
+
+  <p id="status" class="status" role="status" aria-live="polite"></p>
+
+  <section id="result" class="result" hidden>
+    <article class="card">
+      <header class="card-head">
+        <h2 id="store-name"></h2>
+        <span class="badge" id="access"></span>
+        <span class="timing" id="timing"></span>
+      </header>
+      <dl class="urls">
+        <div>
+          <dt>Python <span>xarray, zarr-python</span></dt>
+          <dd><code id="url-python"></code><button type="button" class="ghost" data-copy="url-python">Copy</button></dd>
+        </div>
+        <div>
+          <dt>Browser <span>gridlook, zarr.js</span></dt>
+          <dd><code id="url-browser"></code><button type="button" class="ghost" data-copy="url-browser">Copy</button></dd>
+        </div>
+      </dl>
+      <div class="snippet">
+        <pre><code id="snippet"></code></pre>
+        <button type="button" class="ghost" data-copy="snippet">Copy</button>
+      </div>
+      <div class="actions">
+        <button type="button" class="primary" id="visualise">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3z"/></svg>
+          Visualise
+        </button>
+        <a id="globe-link" class="link" target="_blank" rel="noopener">Globe in a new tab</a>
+      </div>
+    </article>
+
+    <article class="card">
+      <header class="card-head"><h2>Metadata</h2></header>
+      <div id="metadata" class="metadata"></div>
+    </article>
+  </section>
+</main>
+
+<footer class="foot">
+  nginx in front of <a href="https://github.com/antarcticrainforest/zarr-gateway">zarr-gateway</a>,
+  with <a href="https://github.com/d70-t/gridlook">gridlook</a> on the same origin.
+</footer>
+
+<dialog id="globe" class="globe" aria-labelledby="globe-title">
+  <header class="globe-bar">
+    <h2 id="globe-title"></h2>
+    <a id="globe-open" class="link" target="_blank" rel="noopener">New tab</a>
+    <button type="button" class="ghost" id="globe-full">Full screen</button>
+    <button type="button" class="ghost" id="globe-close">Close</button>
+  </header>
+  <iframe id="globe-frame" title="gridlook 3D viewer" allow="fullscreen" referrerpolicy="no-referrer"
+          sandbox="allow-scripts allow-same-origin allow-popups allow-downloads"></iframe>
+</dialog>
+</body>
+</html>

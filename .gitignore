@@ -4,3 +4,4 @@ __pycache__/
 /tests/conformance/fixtures/
 *.pyc
 result
+/demo/run/

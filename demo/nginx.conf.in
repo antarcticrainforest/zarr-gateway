@@ -1,0 +1,126 @@
+# nginx for the zarr-gateway demo. demo/run.sh fills in the @...@ values and
+# writes the result to demo/run/nginx.conf; edit this file, not that one.
+#
+# One origin serves everything, so the browser never mixes http with https,
+# needs no CORS, and gridlook never reaches into another network:
+#
+#   /             the demo page (demo/ui) and its settings (/config.json)
+#   /gridlook/    a copy of gridlook
+#   /z/-/  /s/    the gateway: files under public prefixes, signed links
+#   /api/links    link creation; nginx adds the gateway's token
+#
+# The token stays in this file: /z/{token}/... is not proxied, so through
+# nginx only public files and signed links can be read. Anyone who can reach
+# nginx can create links, though, which is fine for a demo and the reason a
+# real deployment checks who is asking (hardened mode).
+#
+# Runs as a normal user: everything nginx writes goes to demo/run/.
+
+worker_processes 2;
+daemon off;
+pid "@RUN@/nginx.pid";
+error_log stderr warn;
+
+events {
+    worker_connections 1024;
+}
+
+http {
+    # Only what is served here, so no system mime.types is needed.
+    types {
+        text/html                html;
+        text/css                 css;
+        text/javascript          js mjs;
+        application/json         json geojson;
+        application/wasm         wasm;
+        image/svg+xml            svg;
+        image/png                png;
+        image/webp               webp;
+        image/x-icon             ico;
+        font/woff2               woff2;
+    }
+    default_type application/octet-stream;
+
+    access_log "@RUN@/access.log";
+    sendfile on;
+    absolute_redirect off;
+    server_tokens off;
+
+    client_body_temp_path "@RUN@/tmp/body";
+    proxy_temp_path "@RUN@/tmp/proxy";
+    fastcgi_temp_path "@RUN@/tmp/fastcgi";
+    uwsgi_temp_path "@RUN@/tmp/uwsgi";
+    scgi_temp_path "@RUN@/tmp/scgi";
+
+    upstream zarr_gateway {
+        server @UPSTREAM@;
+        keepalive 32;
+    }
+
+    server {
+        listen @LISTEN@;
+        server_name _;
+        root "@UI@";
+        index index.html;
+        charset utf-8;
+
+        # No gzip: chunks are compressed already, and with some zlib builds
+        # nginx logs an alert per compressed response, which is noise on
+        # the terminal during a demo.
+
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # Stream chunks as the gateway sends them instead of spooling large
+        # ones to disk first.
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+
+        # The page. no-cache: edits to demo/ui show up on reload.
+        location / {
+            add_header Cache-Control "no-cache";
+            try_files $uri $uri/ =404;
+        }
+
+        location = /config.json {
+            alias "@RUN@/config.json";
+            add_header Cache-Control "no-store";
+        }
+
+        location /vendor/ {
+            alias "@RUN@/vendor/";
+        }
+
+        location /gridlook/ {
+            alias "@RUN@/gridlook/";
+        }
+
+        location = /gridlook {
+            return 301 /gridlook/;
+        }
+
+        # The gateway, for what anyone may read.
+        location /z/-/ {
+            proxy_pass http://zarr_gateway;
+        }
+
+        location /s/ {
+            proxy_pass http://zarr_gateway;
+        }
+
+        location = /api/links {
+            limit_except POST {
+                deny all;
+            }
+            # The trailing "?" drops whatever query the browser sent.
+            rewrite ^ /api/links?token=@TOKEN@? break;
+            proxy_pass http://zarr_gateway;
+        }
+
+        location = /healthz {
+            proxy_pass http://zarr_gateway;
+        }
+    }
+}

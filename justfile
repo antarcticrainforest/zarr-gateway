@@ -80,6 +80,12 @@ serve-config config *args: release
 link config file days="7": release
     {{bin}} link --config {{quote(config)}} {{quote(file)}} --expires {{days}}
 
+# Demo behind nginx: a page that turns paths into Zarr URLs, with gridlook (see demo/README.md)
+[group('run')]
+[positional-arguments]
+demo +args: release
+    demo/run.sh "$@"
+
 # Like serve, but rebuild and restart on changes to code or the portal page (needs watchexec)
 [group('run')]
 [positional-arguments]

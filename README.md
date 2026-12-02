@@ -221,6 +221,18 @@ the config takes effect for existing links too. A single link cannot be
 revoked early; replacing the key revokes all of them. To share many files
 as one store, aggregate them first and link the result.
 
+## Demo behind nginx
+
+`demo/` puts nginx in front of the gateway, with a page that turns a file
+path into its Zarr URLs, shows the metadata and opens the file in gridlook,
+all on one origin:
+
+```console
+$ just demo /work/bb1234/run1 --public /work/bb1234/run1/shared
+```
+
+See [demo/README.md](demo/README.md).
+
 ## Local mode safety
 
 - A random token is required by default, also on `127.0.0.1`: on shared

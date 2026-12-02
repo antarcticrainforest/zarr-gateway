@@ -1,0 +1,311 @@
+/* The demo page. Colours follow waterpark.dkrz.de: navy, amber, sea teal. */
+
+:root {
+  --navy: #0f1b2d;
+  --amber: #fbbf24;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, monospace;
+  --radius: 10px;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0f1b2d;
+  --surface: #15233a;
+  --raised: #1c2d47;
+  --line: #2b3a4a;
+  --text: #e6eef2;
+  --muted: #8a9ba8;
+  --accent: #3aa9a5;
+  --accent-strong: #5fc7c2;
+  --accent-ink: #062224;
+  --accent-soft: rgba(58, 169, 165, 0.14);
+  --bad: #f87171;
+  --bad-soft: rgba(248, 113, 113, 0.12);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f8f9;
+  --surface: #ffffff;
+  --raised: #e7eef2;
+  --line: #c8d4dc;
+  --text: #0f1b2d;
+  --muted: #5a6d7e;
+  --accent: #0e7c7b;
+  --accent-strong: #0a5f5e;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(14, 124, 123, 0.1);
+  --bad: #b91c1c;
+  --bad-soft: rgba(185, 28, 28, 0.08);
+}
+
+* { box-sizing: border-box; }
+
+html { background: var(--bg); }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  color: var(--text);
+  background: var(--bg);
+  font: 15px/1.55 var(--font);
+}
+
+a { color: var(--accent-strong); }
+code, pre { font-family: var(--mono); }
+
+button {
+  font: inherit;
+  cursor: pointer;
+  border-radius: 7px;
+  border: 1px solid transparent;
+}
+button:disabled { opacity: 0.6; cursor: progress; }
+button:focus-visible, a:focus-visible, input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.6rem 1.1rem;
+  font-weight: 600;
+  color: var(--accent-ink);
+  background: var(--accent);
+  white-space: nowrap;
+}
+.primary:hover:not(:disabled) { background: var(--accent-strong); }
+.primary svg { width: 1.1rem; height: 1.1rem; fill: none; stroke: currentColor; stroke-width: 1.8; }
+
+.ghost {
+  padding: 0.3rem 0.7rem;
+  font-size: 0.85rem;
+  color: var(--text);
+  background: transparent;
+  border-color: var(--line);
+  white-space: nowrap;
+}
+.ghost:hover { border-color: var(--accent); color: var(--accent-strong); }
+
+.link { font-size: 0.9rem; text-decoration: none; }
+.link::after { content: " \2197"; }
+.link:hover { text-decoration: underline; }
+
+/* Header */
+
+.top {
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+  padding: 0.9rem clamp(1rem, 4vw, 2.5rem);
+  border-bottom: 1px solid var(--line);
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  color: var(--text);
+  font-weight: 650;
+  font-size: 1.05rem;
+  text-decoration: none;
+}
+.mark { width: 30px; height: 30px; }
+.mark-tile { fill: var(--navy); }
+:root[data-theme="dark"] .mark-tile { fill: #1c2d47; }
+.mark-cells rect { fill: rgba(189, 238, 234, 0.35); }
+.mark-cells rect.on { fill: var(--amber); }
+.poc {
+  font-size: 0.75rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 0.1rem 0.6rem;
+}
+.theme { margin-left: auto; padding: 0.35rem; line-height: 0; }
+.theme svg { width: 18px; height: 18px; fill: currentColor; }
+
+/* Main column */
+
+main {
+  flex: 1;
+  width: 100%;
+  max-width: 68rem;
+  margin: 0 auto;
+  padding: clamp(1.5rem, 5vw, 3.5rem) clamp(1rem, 4vw, 2.5rem) 2rem;
+}
+
+.intro h1 {
+  margin: 0 0 0.6rem;
+  font-size: clamp(1.7rem, 3.6vw, 2.4rem);
+  line-height: 1.15;
+  letter-spacing: -0.01em;
+  font-weight: 650;
+}
+.intro p { margin: 0 0 1.8rem; max-width: 44rem; color: var(--muted); font-size: 1.02rem; }
+
+.open label {
+  display: block;
+  margin-bottom: 0.4rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.field { display: flex; gap: 0.6rem; }
+.field input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.6rem 0.85rem;
+  font: 0.95rem var(--mono);
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+.field input::placeholder { color: var(--muted); opacity: 0.7; }
+
+.dirs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  margin-top: 0.7rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+.dirs button {
+  font: 0.8rem var(--mono);
+  padding: 0.15rem 0.55rem;
+  color: var(--text);
+  background: var(--surface);
+  border-color: var(--line);
+}
+.dirs button:hover { border-color: var(--accent); }
+.dirs button small { font-family: var(--font); color: var(--accent-strong); margin-left: 0.3rem; }
+
+.status { min-height: 1.5rem; margin: 1rem 0; color: var(--muted); }
+.status.error {
+  padding: 0.6rem 0.85rem;
+  color: var(--bad);
+  background: var(--bad-soft);
+  border: 1px solid color-mix(in srgb, var(--bad) 35%, transparent);
+  border-radius: 7px;
+}
+
+/* Result */
+
+.result { display: grid; gap: 1.25rem; }
+
+.card {
+  min-width: 0;
+  padding: 1.25rem 1.4rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.card-head { display: flex; align-items: center; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 1rem; }
+.card-head h2 { margin: 0; font-size: 1.1rem; font-weight: 650; }
+#store-name { font-family: var(--mono); }
+.badge {
+  font-size: 0.78rem;
+  padding: 0.15rem 0.6rem;
+  border-radius: 999px;
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+}
+.timing { margin-left: auto; font-size: 0.85rem; color: var(--muted); }
+
+.urls { margin: 0 0 1rem; display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.75rem; }
+.urls dt { font-size: 0.85rem; font-weight: 600; margin-bottom: 0.25rem; }
+.urls dt span { font-weight: 400; color: var(--muted); margin-left: 0.3rem; }
+.urls dd { margin: 0; display: flex; gap: 0.5rem; align-items: center; }
+.urls code, .snippet pre {
+  flex: 1;
+  min-width: 0;
+  padding: 0.45rem 0.7rem;
+  font-size: 0.82rem;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.urls code { overflow-x: auto; white-space: nowrap; }
+
+.snippet { display: flex; gap: 0.5rem; align-items: flex-start; margin-bottom: 1.2rem; }
+.snippet pre { margin: 0; overflow-x: auto; line-height: 1.5; }
+
+.actions { display: flex; align-items: center; flex-wrap: wrap; gap: 1.2rem; }
+
+/* The xarray repr only knows Jupyter's theme variables: give it ours. */
+.metadata {
+  overflow-x: auto;
+  --xr-font-color0: var(--text);
+  --xr-font-color2: color-mix(in srgb, var(--text) 62%, transparent);
+  --xr-font-color3: color-mix(in srgb, var(--text) 40%, transparent);
+  --xr-border-color: var(--line);
+  --xr-disabled-color: var(--line);
+  --xr-background-color: var(--surface);
+  --xr-background-color-row-even: var(--surface);
+  --xr-background-color-row-odd: var(--raised);
+}
+.metadata .xr-wrap { max-width: none; }
+.metadata:empty::before { content: "Loading metadata…"; color: var(--muted); }
+
+.foot {
+  padding: 1.2rem clamp(1rem, 4vw, 2.5rem);
+  font-size: 0.82rem;
+  color: var(--muted);
+  border-top: 1px solid var(--line);
+  text-align: center;
+}
+
+/* gridlook over the whole window, as waterpark's "Visualise" does. */
+
+.globe {
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: #e6eef2;
+  background: var(--navy);
+}
+.globe[open] { display: flex; flex-direction: column; }
+.globe::backdrop { background: rgb(0 0 0 / 0.6); }
+.globe-bar {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.5rem 0.75rem 0.5rem 1rem;
+  border-bottom: 1px solid #2b3a4a;
+}
+.globe-bar h2 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font: 400 0.9rem var(--mono);
+  color: #c3d0d8;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.globe-bar .link { color: #5fc7c2; }
+.globe-bar .ghost { color: #e6eef2; border-color: #4c5d6c; }
+.globe-bar .ghost:hover { color: #5fc7c2; border-color: #5fc7c2; }
+.globe iframe { flex: 1; width: 100%; border: 0; background: #000; }
+/* Full screen hides the bar; Esc brings it back. */
+.globe:fullscreen .globe-bar { display: none; }
+
+@media (max-width: 640px) {
+  .field { flex-direction: column; }
+  .urls dd, .snippet { flex-direction: column; align-items: stretch; }
+}

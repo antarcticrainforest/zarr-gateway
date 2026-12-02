@@ -1,0 +1,17 @@
+# zarr-gateway behind the demo's nginx. demo/run.sh starts the gateway with
+# this file and passes the rest on the command line: the directories, the
+# public prefixes, the address (loopback) and a fresh token per start, which
+# only nginx gets to know.
+
+[links]
+# The page asks for a signed link for every file outside the public prefixes.
+allow_public = true
+# Short-lived: long enough for a meeting and to try the URLs afterwards.
+default_expiry = 1
+max_expiry = 7
+# Kept in demo/run/, so links stay valid when the demo restarts. Delete the
+# file to invalidate every link handed out so far.
+key_file = "${ZG_DEMO_RUN:-run}/link.key"
+
+[encoding]
+python = "lz4"
