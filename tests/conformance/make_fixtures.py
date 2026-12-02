@@ -106,6 +106,25 @@ def nc4_contiguous(path: Path) -> None:
         c[:] = netCDF4.stringtochar(np.array(["alpha", "bravo", "charlie"], dtype="S8"))
 
 
+def nc4_data_first(path: Path) -> None:
+    """The data variable defined before its coordinates, as xarray writes
+    files. netCDF-C 4.10 then gives the data variable a _Netcdf4Dimid too."""
+    with netCDF4.Dataset(path, "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 4)
+        ds.createDimension("lat", 18)
+        ds.createDimension("lon", 36)
+        v = ds.createVariable("tas", "f4", ("time", "lat", "lon"), zlib=True)
+        v.units = "K"
+        v[:] = (280 + RNG.standard_normal((4, 18, 36))).astype("f4")
+        t = ds.createVariable("time", "i8", ("time",))
+        t.units = "days since 2026-01-01 00:00:00"
+        t[:] = np.arange(4)
+        lat = ds.createVariable("lat", "f8", ("lat",))
+        lat[:] = np.linspace(-85.0, 85.0, 18)
+        lon = ds.createVariable("lon", "f8", ("lon",))
+        lon[:] = np.linspace(0.0, 350.0, 36)
+
+
 def h5_plain(path: Path) -> None:
     """A plain HDF5 file (not written by netCDF): no dimension scales, a
     compact dataset and a chunked one."""
@@ -331,6 +350,7 @@ FIXTURES = {
     "nc4_shuffle_zlib.nc": nc4_shuffle_zlib,
     "nc4_partial_edges.nc": nc4_partial_edges,
     "nc4_contiguous.nc": nc4_contiguous,
+    "nc4_data_first.nc": nc4_data_first,
     "nc4_unallocated.nc": nc4_unallocated,
     "nc4_big_endian.nc": nc4_big_endian,
     "nc4_fletcher32.nc": nc4_fletcher32,

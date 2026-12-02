@@ -67,15 +67,15 @@ pub fn open(path: &Path) -> Result<Dataset> {
     }
 
     // netCDF dimension ids, used for multi-dimensional coordinate variables.
-    let mut dimid_names: HashMap<i64, String> = HashMap::new();
-    for (name, ds) in &datasets {
-        if let Ok(attr) = ds.attr("_Netcdf4Dimid")
-            && let Ok(v) = attr.read_raw::<i32>()
-            && let Some(id) = v.first()
-        {
-            dimid_names.insert(*id as i64, name.clone());
-        }
-    }
+    let dimid_names = dimension_ids(datasets.iter().map(|(name, ds)| {
+        let is_scale = attr_string(ds, "CLASS").as_deref() == Some("DIMENSION_SCALE");
+        let id = ds
+            .attr("_Netcdf4Dimid")
+            .ok()
+            .and_then(|attr| attr.read_raw::<i32>().ok())
+            .and_then(|v| v.first().copied());
+        (name.as_str(), is_scale, id)
+    }));
 
     // Dimension lengths come from the dimension scales: on an unlimited
     // dimension a variable's own extent can be shorter than the dimension,
@@ -112,6 +112,22 @@ pub fn open(path: &Path) -> Result<Dataset> {
         }
     }
     Ok(dataset)
+}
+
+/// netCDF dimension ids and the dimensions they name, from (dataset name,
+/// is a dimension scale, `_Netcdf4Dimid`). Only dimension scales name
+/// dimensions: netCDF-C 4.10 also puts `_Netcdf4Dimid` on other variables
+/// (on `tas`, next to `time`, in a file xarray wrote), and which of the two
+/// won used to depend on the order the file lists its datasets in.
+fn dimension_ids<'a>(
+    datasets: impl IntoIterator<Item = (&'a str, bool, Option<i32>)>,
+) -> HashMap<i64, String> {
+    datasets
+        .into_iter()
+        .filter_map(|(name, is_scale, id)| {
+            Some((i64::from(id.filter(|_| is_scale)?), name.to_string()))
+        })
+        .collect()
 }
 
 fn dimension_names(
@@ -521,5 +537,25 @@ fn read_attr(attr: &Attribute) -> Option<Value> {
                 .collect(),
         )),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dimension_ids;
+
+    #[test]
+    fn only_dimension_scales_name_dimensions() {
+        // As netCDF-C 4.10 writes xarray's files: the data variable carries
+        // the id of its first dimension as well. Either order gives `time`.
+        let tas = ("tas", false, Some(0));
+        let time = ("time", true, Some(0));
+        let lat = ("lat", true, Some(1));
+        for datasets in [[tas, time, lat], [time, tas, lat], [lat, time, tas]] {
+            let ids = dimension_ids(datasets);
+            assert_eq!(ids.len(), 2);
+            assert_eq!(ids[&0], "time");
+            assert_eq!(ids[&1], "lat");
+        }
     }
 }

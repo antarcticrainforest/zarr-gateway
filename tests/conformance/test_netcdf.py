@@ -13,6 +13,7 @@ NETCDF = [
     "nc4_shuffle_zlib.nc",
     "nc4_partial_edges.nc",
     "nc4_contiguous.nc",
+    "nc4_data_first.nc",
     "nc4_unallocated.nc",
     "nc4_big_endian.nc",
     "nc4_fletcher32.nc",
