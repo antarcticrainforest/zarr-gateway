@@ -65,9 +65,20 @@ pub struct EncodingSection {
     pub python: Option<String>,
     /// Uncompressed data for python clients: "compress" (default) or "pass-through".
     pub python_raw: Option<String>,
+    /// Compressed data for python clients: "pass-through" (default) or "reencode".
+    pub python_native: Option<String>,
 }
 
 impl EncodingSection {
+    pub fn python_native(&self) -> anyhow::Result<zarr_gateway_core::NativePolicy> {
+        match &self.python_native {
+            None => Ok(zarr_gateway_core::NativePolicy::default()),
+            Some(name) => name
+                .parse()
+                .map_err(|e| anyhow::anyhow!("encoding.python_native: {e}")),
+        }
+    }
+
     pub fn python_raw(&self) -> anyhow::Result<zarr_gateway_core::RawPolicy> {
         match &self.python_raw {
             None => Ok(zarr_gateway_core::RawPolicy::default()),
@@ -621,6 +632,24 @@ mod tests {
             0o644,
         );
         assert!(Config::load(&wrong).unwrap().encoding.python_raw().is_err());
+        let native = write(
+            dir.path(),
+            "n.toml",
+            "[encoding]\npython_native = \"reencode\"\n",
+            0o644,
+        );
+        let policy = Config::load(&native)
+            .unwrap()
+            .encoding
+            .python_native()
+            .unwrap();
+        assert_eq!(policy, zarr_gateway_core::NativePolicy::Reencode);
+        let policy = Config::load(&default)
+            .unwrap()
+            .encoding
+            .python_native()
+            .unwrap();
+        assert_eq!(policy, zarr_gateway_core::NativePolicy::PassThrough);
         let bad = write(
             dir.path(),
             "c.toml",

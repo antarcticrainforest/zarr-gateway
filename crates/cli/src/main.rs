@@ -60,6 +60,11 @@ enum Command {
         /// codec, or send it as stored [default: from the config, else compress].
         #[arg(long, value_name = "compress|pass-through")]
         python_raw: Option<zarr_gateway_core::RawPolicy>,
+        /// Compressed data (zlib, shuffle) for python clients: send it as
+        /// stored, or re-encode it with the python codec [default: from the
+        /// config, else pass-through].
+        #[arg(long, value_name = "pass-through|reencode")]
+        python_native: Option<zarr_gateway_core::NativePolicy>,
     },
     /// Create signed links that open single files for anyone until they expire.
     ///
@@ -98,6 +103,13 @@ enum Command {
         /// Uncompressed data for python clients.
         #[arg(long, value_name = "compress|pass-through", default_value = "compress")]
         python_raw: zarr_gateway_core::RawPolicy,
+        /// Compressed data for python clients.
+        #[arg(
+            long,
+            value_name = "pass-through|reencode",
+            default_value = "pass-through"
+        )]
+        python_native: zarr_gateway_core::NativePolicy,
     },
 }
 
@@ -120,6 +132,7 @@ fn main() -> ExitCode {
             no_token,
             python_codec,
             python_raw,
+            python_native,
         } => serve(
             dirs,
             config,
@@ -130,6 +143,7 @@ fn main() -> ExitCode {
                 no_token,
                 python_codec,
                 python_raw,
+                python_native,
             },
         ),
         Command::Link {
@@ -148,12 +162,14 @@ fn main() -> ExitCode {
             json,
             python_codec,
             python_raw,
+            python_native,
         } => inspect(
             &files,
             json,
             &zarr_gateway_core::EncodingOptions {
                 python: python_codec,
                 python_raw,
+                python_native,
             },
         ),
     };
@@ -193,6 +209,7 @@ struct ServeOptions {
     no_token: bool,
     python_codec: Option<zarr_gateway_core::Codec>,
     python_raw: Option<zarr_gateway_core::RawPolicy>,
+    python_native: Option<zarr_gateway_core::NativePolicy>,
 }
 
 fn serve(
@@ -207,6 +224,7 @@ fn serve(
         no_token,
         python_codec,
         python_raw,
+        python_native,
     } = options;
     let config = match &config_path {
         Some(path) => config::Config::load(path)?,
@@ -248,6 +266,10 @@ fn serve(
         python_raw: match python_raw {
             Some(policy) => policy,
             None => config.encoding.python_raw()?,
+        },
+        python_native: match python_native {
+            Some(policy) => policy,
+            None => config.encoding.python_native()?,
         },
     };
     let runtime = tokio::runtime::Runtime::new()?;
@@ -521,12 +543,14 @@ mod tests {
             no_token,
             python_codec,
             python_raw,
+            python_native,
         } = cli.command
         else {
             panic!("not serve");
         };
         assert_eq!(python_codec, None);
         assert_eq!(python_raw, None);
+        assert_eq!(python_native, None);
         assert_eq!(dirs, [PathBuf::from("/a"), PathBuf::from("/b")]);
         assert_eq!(public, [PathBuf::from("/a/pub"), PathBuf::from("/b/pub")]);
         assert_eq!(bind.unwrap().port(), 9000);

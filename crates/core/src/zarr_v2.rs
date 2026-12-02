@@ -20,6 +20,50 @@ pub struct EncodingOptions {
     pub python: Codec,
     /// What the python profile does with uncompressed data.
     pub python_raw: RawPolicy,
+    /// What the python profile does with data stored compressed.
+    pub python_native: NativePolicy,
+}
+
+/// What to do with data the file stores compressed (zlib, shuffle) for
+/// python clients.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NativePolicy {
+    /// Send the stored chunks untouched; the client decompresses zlib.
+    #[default]
+    PassThrough,
+    /// Decompress on the server and compress with the python codec, so the
+    /// client gets LZ4 or zstd, which it decompresses several times faster.
+    /// Costs server CPU; pays off when the server has cores to spare. With
+    /// `python = zlib` there is nothing to gain and chunks pass through.
+    Reencode,
+}
+
+impl NativePolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NativePolicy::PassThrough => "pass-through",
+            NativePolicy::Reencode => "reencode",
+        }
+    }
+}
+
+impl fmt::Display for NativePolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for NativePolicy {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pass-through" | "passthrough" => Ok(NativePolicy::PassThrough),
+            "reencode" | "re-encode" => Ok(NativePolicy::Reencode),
+            other => Err(Error::other(format!(
+                "unknown native policy {other:?}; use pass-through or reencode"
+            ))),
+        }
+    }
 }
 
 /// What to do with data stored without compression (netCDF3, contiguous or
@@ -97,6 +141,19 @@ impl Profile {
                         encoding: options.python.encoding(shuffle_size(&array.dtype)),
                         dtype: array.dtype,
                         mode: Mode::Compress,
+                    }
+                }
+                // Stored compressed: re-encoded with the python codec if asked
+                // to and if that codec is not zlib anyway.
+                Some(encoding)
+                    if !encoding.is_raw()
+                        && options.python_native == NativePolicy::Reencode
+                        && options.python != Codec::Zlib =>
+                {
+                    ServedArray {
+                        encoding: options.python.encoding(shuffle_size(&array.dtype)),
+                        dtype: array.dtype,
+                        mode: Mode::Transcode,
                     }
                 }
                 Some(encoding) => ServedArray {
@@ -256,6 +313,30 @@ fn zarray_json(array: &Array, plan: &ServedArray) -> Value {
 /// Produce the bytes of chunk `idx` as advertised by `plan`.
 /// Returns `None` when the chunk is missing (served as 404).
 pub fn encode_chunk(array: &Array, plan: &ServedArray, idx: &[u64]) -> Result<Option<Vec<u8>>> {
+    // Re-encoding stored chunks whose filters match the output's (shuffle by
+    // the same element size, typically): only the compressor changes, so
+    // the filters are neither undone nor redone.
+    if plan.mode == Mode::Transcode
+        && !array.dtype.needs_swap_to(plan.dtype.order)
+        && let Some(native) = array.source.native_encoding()
+        && native.compressor.is_some()
+        && native.filters == plan.encoding.filters
+    {
+        return match array.source.fetch(idx, true)? {
+            Chunk::Missing => Ok(None),
+            Chunk::Native(bytes) => {
+                let filtered = native.decompress(bytes)?;
+                check_chunk_len(array, idx, filtered.len())?;
+                Ok(Some(plan.encoding.compress(&filtered)?))
+            }
+            // Not stored with all filters applied (e.g. HDF5 skipped one for
+            // this chunk): take the general path.
+            Chunk::Raw(raw) => {
+                check_chunk_len(array, idx, raw.len())?;
+                Ok(Some(plan.encoding.encode(&raw)?))
+            }
+        };
+    }
     let prefer_native = plan.mode == Mode::PassThrough;
     let raw = match array.source.fetch(idx, prefer_native)? {
         Chunk::Missing => return Ok(None),
@@ -272,19 +353,24 @@ pub fn encode_chunk(array: &Array, plan: &ServedArray, idx: &[u64]) -> Result<Op
         Chunk::Raw(raw) => raw,
     };
     let mut raw = raw;
-    if raw.len() != array.chunk_nbytes() {
-        return Err(Error::other(format!(
-            "{}: chunk {:?} has {} bytes, expected {}",
-            array.name,
-            idx,
-            raw.len(),
-            array.chunk_nbytes()
-        )));
-    }
+    check_chunk_len(array, idx, raw.len())?;
     if array.dtype.needs_swap_to(plan.dtype.order) {
         byteswap_in_place(&mut raw, array.dtype.size);
     }
     Ok(Some(plan.encoding.encode(&raw)?))
+}
+
+fn check_chunk_len(array: &Array, idx: &[u64], len: usize) -> Result<()> {
+    if len == array.chunk_nbytes() {
+        return Ok(());
+    }
+    Err(Error::other(format!(
+        "{}: chunk {:?} has {} bytes, expected {}",
+        array.name,
+        idx,
+        len,
+        array.chunk_nbytes()
+    )))
 }
 
 #[cfg(test)]
@@ -438,5 +524,58 @@ mod tests {
             let browser = Profile::Browser.plan(&a, &options);
             assert_eq!(browser.encoding, Codec::Zlib.encoding(None));
         }
+    }
+
+    #[test]
+    fn python_reencodes_stored_compression_only_when_asked() {
+        // A source stored as shuffle + zlib, like most netCDF4 files.
+        struct Deflated(Vec<u8>);
+        impl ArraySource for Deflated {
+            fn native_encoding(&self) -> Option<Encoding> {
+                Some(Encoding::shuffle_zlib(4, 4))
+            }
+            fn fetch(&self, _idx: &[u64], prefer_native: bool) -> Result<Chunk> {
+                Ok(if prefer_native {
+                    Chunk::Native(Encoding::shuffle_zlib(4, 4).encode(&self.0)?)
+                } else {
+                    Chunk::Raw(self.0.clone())
+                })
+            }
+            fn describe(&self) -> String {
+                "deflated".into()
+            }
+        }
+        let raw: Vec<u8> = [1.5f32, -2.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut a = array();
+        a.dtype = DType::new(Kind::Float, 4, ByteOrder::Little);
+        a.source = Arc::new(Deflated(raw.clone()));
+
+        let default = Profile::Python.plan(&a, &EncodingOptions::default());
+        assert_eq!(default.mode, Mode::PassThrough);
+
+        let reencode = EncodingOptions {
+            python_native: NativePolicy::Reencode,
+            ..EncodingOptions::default()
+        };
+        let plan = Profile::Python.plan(&a, &reencode);
+        assert_eq!(plan.mode, Mode::Transcode);
+        assert_eq!(plan.encoding, Codec::Lz4.encoding(Some(4)));
+        let bytes = encode_chunk(&a, &plan, &[0]).unwrap().unwrap();
+        assert_eq!(plan.encoding.decode(bytes).unwrap(), raw);
+
+        // Re-encoding zlib as zlib gains nothing: pass through instead.
+        let zlib = EncodingOptions {
+            python: Codec::Zlib,
+            ..reencode
+        };
+        assert_eq!(Profile::Python.plan(&a, &zlib).mode, Mode::PassThrough);
+        assert_eq!(
+            "re-encode".parse::<NativePolicy>().unwrap(),
+            NativePolicy::Reencode
+        );
+        assert!("always".parse::<NativePolicy>().is_err());
     }
 }

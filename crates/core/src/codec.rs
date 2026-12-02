@@ -178,14 +178,32 @@ impl Encoding {
                 other => return Err(Error::other(format!("{other:?} is not a Zarr v2 filter"))),
             });
         }
-        let input = data.as_deref().unwrap_or(raw);
+        self.compress(data.as_deref().unwrap_or(raw))
+    }
+
+    /// Only the compressor stage of `encode`: `filtered` has had the filters
+    /// applied already.
+    pub fn compress(&self, filtered: &[u8]) -> Result<Vec<u8>> {
         match &self.compressor {
-            None => Ok(input.to_vec()),
-            Some(Filter::Deflate { level }) => deflate(input, *level),
-            Some(Filter::Lz4) => Ok(lz4_flex::block::compress_prepend_size(input)),
-            Some(Filter::Zstd { level }) => {
-                zstd::bulk::compress(input, *level).map_err(|e| Error::other(format!("zstd: {e}")))
-            }
+            None => Ok(filtered.to_vec()),
+            Some(Filter::Deflate { level }) => deflate(filtered, *level),
+            Some(Filter::Lz4) => Ok(lz4_flex::block::compress_prepend_size(filtered)),
+            Some(Filter::Zstd { level }) => zstd::bulk::compress(filtered, *level)
+                .map_err(|e| Error::other(format!("zstd: {e}"))),
+            Some(other) => Err(Error::other(format!(
+                "{other:?} is not a Zarr v2 compressor"
+            ))),
+        }
+    }
+
+    /// Only the compressor stage of `decode`: the result still has the
+    /// filters applied.
+    pub fn decompress(&self, encoded: Vec<u8>) -> Result<Vec<u8>> {
+        match &self.compressor {
+            None => Ok(encoded),
+            Some(Filter::Deflate { .. }) => inflate(&encoded),
+            Some(Filter::Lz4) => lz4_decompress(&encoded),
+            Some(Filter::Zstd { .. }) => zstd_decompress(&encoded),
             Some(other) => Err(Error::other(format!(
                 "{other:?} is not a Zarr v2 compressor"
             ))),
@@ -193,17 +211,7 @@ impl Encoding {
     }
 
     pub fn decode(&self, encoded: Vec<u8>) -> Result<Vec<u8>> {
-        let mut data = match &self.compressor {
-            None => encoded,
-            Some(Filter::Deflate { .. }) => inflate(&encoded)?,
-            Some(Filter::Lz4) => lz4_decompress(&encoded)?,
-            Some(Filter::Zstd { .. }) => zstd_decompress(&encoded)?,
-            Some(other) => {
-                return Err(Error::other(format!(
-                    "{other:?} is not a Zarr v2 compressor"
-                )));
-            }
-        };
+        let mut data = self.decompress(encoded)?;
         for filter in self.filters.iter().rev() {
             data = match filter {
                 Filter::Shuffle { elementsize } => unshuffle(&data, *elementsize),

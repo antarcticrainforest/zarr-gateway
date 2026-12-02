@@ -73,6 +73,12 @@ global lock. GRIB values are decoded by the pure-Rust
   bytes; `python_raw = "pass-through"` (or `--python-raw pass-through`)
   sends it as stored instead, which is faster on loopback and on HPC
   networks above a few Gbit/s.
+  Data the file stores compressed (zlib, shuffle) passes through as
+  stored; `python_native = "reencode"` (or `--python-native reencode`)
+  decompresses it on the server and sends it with the python codec
+  instead. The client then decompresses LZ4 rather than zlib, often the
+  largest client-side cost for big netCDF4 files, at the price of server
+  CPU, so it pays off on servers with cores to spare.
 - `browser`: zlib only, little-endian, and raw data compressed, because
   browsers are usually bandwidth-bound and zlib is what every browser Zarr
   reader supports.
@@ -141,6 +147,7 @@ then the defaults:
 | config file | `-c, --config` or `ZARR_GATEWAY_CONFIG` | |
 | python codec | `--python-codec` | `[encoding] python` (default `lz4`) |
 | uncompressed data, python | `--python-raw` | `[encoding] python_raw` (default `compress`) |
+| compressed data, python | `--python-native` | `[encoding] python_native` (default `pass-through`) |
 
 `DIR` and `--public` replace the lists from the config rather than adding
 to them. Link settings come from the config only.
@@ -164,6 +171,7 @@ key_file       = "~/.config/zarr-gateway/link.key"   # created if missing (mode 
 [encoding]
 python     = "lz4"                  # re-encoding for python clients: zlib, lz4 or zstd
 python_raw = "compress"             # uncompressed data: compress, or pass-through as stored
+python_native = "pass-through"      # zlib/shuffle data: pass-through, or reencode with the python codec
 ```
 
 Relative paths are relative to the config file. A file holding a secret

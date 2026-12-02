@@ -72,3 +72,25 @@ def test_raw_data_compressed_or_passed_through(by_codec, raw_pass_through, name)
     a = xr.open_zarr(compressed.url(name), consolidated=True, zarr_format=2).load()
     b = xr.open_zarr(raw.url(name), consolidated=True, zarr_format=2).load()
     xr.testing.assert_identical(a, b)
+
+
+@pytest.fixture(scope="module")
+def reencoding(fixture_dir):
+    proc, url = _start(gateway_binary(), [fixture_dir],
+                       ["--token", TOKEN, "--python-native", "reencode"])
+    yield Gateway(url, fixture_dir)
+    proc.terminate()
+    proc.wait(timeout=10)
+
+
+def test_reencoding_stored_zlib(by_codec, reencoding):
+    name, var = "nc4_shuffle_zlib.nc", "tas"
+    stored, reencoded = by_codec["lz4"], reencoding
+    zarray = lambda gw: json.loads(gw.get(gw.url(name) + f"/{var}/.zarray")[2])
+    # Default: the stored shuffle + zlib chunks pass through untouched.
+    assert zarray(stored)["compressor"]["id"] == "zlib"
+    # reencode: the same data, as shuffle + LZ4.
+    assert zarray(reencoded)["compressor"]["id"] == "lz4"
+    a = xr.open_zarr(stored.url(name), consolidated=True, zarr_format=2).load()
+    b = xr.open_zarr(reencoded.url(name), consolidated=True, zarr_format=2).load()
+    xr.testing.assert_identical(a, b)
