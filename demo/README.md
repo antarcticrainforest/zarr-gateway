@@ -94,6 +94,85 @@ under a public name, the hosted gridlook works as well.
   Delete it to invalidate every link handed out so far.
 - `demo/run/nginx.conf` contains the token and is created with mode 600.
 
+## Gateway and page on different hosts
+
+The gateway runs where the data is, say a Levante node, and the page on a
+host your colleagues can reach, say a VM:
+
+```
+browser ──> demo host :8080 (nginx) ── /z/-/  /s/  /api/links ──> gateway host :8321
+                                    └─ /  /gridlook/  served by the demo host
+```
+
+Only the demo host talks to the gateway; people need no route to it. The
+gateway hands out paths only, never its own address, and the page puts its
+own in front, so every URL names the demo host:
+`http://demo-host:8080/s/<link>/python/tas.zarr`.
+
+`demo/systemd/` has what this takes.
+
+### On the gateway host
+
+```console
+$ just dist                      # a binary for glibc 2.28, as on Levante
+$ scp target/x86_64-unknown-linux-gnu/release/zarr-gateway levante:.local/bin/
+```
+
+There, install `demo.toml` (port, directories, token; mode 600) and the user
+unit `zarr-gateway@.service`, then
+`systemctl --user enable --now zarr-gateway@demo`. The comments in both
+files have the steps.
+
+A user unit on a compute node needs a running user systemd instance, and
+lingering to survive your logout, which sites may not allow; Slurm may also
+clean up when your allocation ends. If `systemctl --user status` does not
+answer there, run the same command as a batch job:
+
+```bash
+#!/bin/bash
+#SBATCH --job-name=zarr-gateway --partition=shared --account=<project>
+#SBATCH --time=12:00:00 --cpus-per-task=8 --mem=16G
+exec ~/.local/bin/zarr-gateway serve --config ~/.config/zarr-gateway/demo.toml
+```
+
+### On the demo host
+
+It needs nginx, curl and this repository (or its `demo/` folder) in
+`/opt/zarr-gateway`, not the gateway binary. Install the system unit
+`zarr-gateway-demo.service` and its settings in `/etc/zarr-gateway-demo.env`:
+the gateway's address and token, where nginx listens, and the directories
+to offer as shortcuts. Check that the gateway answers from there first:
+`curl http://gateway-host:8321/healthz`. If the gateway moves to another
+node, change `GATEWAY` and restart the unit.
+
+Set `public_url` in the gateway's `demo.toml` to the demo page's address
+too: `zarr-gateway link` on the gateway host then prints links your
+colleagues can open.
+
+### https
+
+If the demo host already runs nginx with a certificate, let it forward a
+path to the demo and strip the prefix, with the demo on loopback
+(`LISTEN=127.0.0.1:8080`) and `PUBLIC_URL=https://demo.example.org/zarr`:
+
+```nginx
+location /zarr/ {
+    proxy_pass http://127.0.0.1:8080/;
+    proxy_buffering off;
+}
+```
+
+The page loads everything relative to its own address, so it works under
+the prefix as it is.
+
+### Before inviting people
+
+- The gateway runs as your account. Anyone who can open the page can get a
+  link to any file under `dirs` that your account can read, so point `dirs`
+  at data meant for the audience.
+- Between the two hosts it is plain http, and link requests carry the token.
+  Keep the gateway's port to the demo host where a firewall allows it.
+
 ## Options
 
 ```
@@ -111,7 +190,8 @@ With `--upstream`, nginx goes in front of a gateway you started yourself,
 for example on another node. Set `ZARR_GATEWAY_TOKEN` to its token (or
 leave it unset for one started with `--no-token`), and enable
 `links.allow_public` in its config if the page should hand out links.
-Directories given then only appear as shortcuts on the page.
+Directories given then only appear as shortcuts on the page: absolute paths
+on the gateway's host, which need not exist where the page runs.
 
 ## Files
 
@@ -121,4 +201,5 @@ Directories given then only appear as shortcuts on the page.
 | `nginx.conf.in` | the nginx config; `run.sh` fills in paths, ports and the token |
 | `gateway.toml` | the gateway's settings for the demo: links and encoding |
 | `ui/` | the page: `index.html`, `app.js`, `app.css` |
+| `systemd/` | units, config and env file for the gateway and the page on different hosts |
 | `run/` | created on start, not in git: rendered config, logs, downloads, link key |

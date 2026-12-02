@@ -46,9 +46,11 @@ Options:
   -g, --gateway ADDR:PORT  where the gateway listens [default: $gateway]
   -c, --config FILE        gateway config [default: demo/gateway.toml]
       --upstream HOST:PORT put nginx in front of a gateway that is already
-                           running instead of starting one. Its token comes
-                           from ZARR_GATEWAY_TOKEN ("-" for --no-token);
-                           DIR... are then only offered as shortcuts.
+                           running, here or on another host, instead of
+                           starting one. Its token comes from
+                           ZARR_GATEWAY_TOKEN ("-" for --no-token). DIR...
+                           are then only offered as shortcuts: absolute
+                           paths on the gateway's host.
       --bin FILE           gateway binary [default: target/release/zarr-gateway]
   -h, --help               show this help
 
@@ -70,6 +72,8 @@ while (($#)); do
         ;;
     -l | --listen | -u | --public-url | -p | --public | -g | --gateway | -c | --config | --upstream | --bin)
         (($# >= 2)) || die "$1 needs a value"
+        # Only the public URL may be empty: the address in the browser.
+        [[ -n $2 || $1 == -u || $1 == --public-url ]] || die "$1 needs a value"
         case $1 in
         -l | --listen) listen=$2 ;;
         -u | --public-url) public_url=${2%/} ;;
@@ -98,8 +102,19 @@ command -v "$nginx" >/dev/null ||
     die "nginx not found. NixOS: nix shell nixpkgs#nginx; Debian/Ubuntu: apt install nginx-light; or set ZG_DEMO_NGINX"
 command -v curl >/dev/null || die "curl not found"
 
-# Absolute paths for the page's shortcuts and the gateway.
-absolute() { (cd -- "$1" 2>/dev/null && pwd) || die "no such directory: $1"; }
+# Absolute paths for the page's shortcuts and the gateway. With --upstream
+# the directories are on the gateway's machine, not necessarily here, so
+# they are taken as given.
+absolute() {
+    if [[ -n $upstream ]]; then
+        [[ $1 == /* ]] || die "with --upstream, give directories as absolute paths on the gateway's machine: $1"
+        local dir=$1
+        while [[ $dir == */ && $dir != / ]]; do dir=${dir%/}; done
+        printf '%s\n' "$dir"
+    else
+        (cd -- "$1" 2>/dev/null && pwd) || die "no such directory: $1"
+    fi
+}
 for i in "${!dirs[@]}"; do dirs[i]=$(absolute "${dirs[i]}"); done
 for i in "${!public[@]}"; do public[i]=$(absolute "${public[i]}"); done
 
@@ -223,8 +238,10 @@ conf=${conf//@TOKEN@/"$(urlencode "$token")"}
 "$nginx" -t -q -p "$run" -c "$run/nginx.conf" -e stderr || die "nginx rejected $run/nginx.conf"
 
 if [[ -n ${gateway_pid:-} ]]; then
+    dirs_label="Serving  "
     public_note="(none: files get signed links)"
 else
+    dirs_label="Shortcuts"
     public_note="(as the gateway is configured)"
 fi
 host=${listen%:*}
@@ -239,7 +256,7 @@ cat <<EOF
   Open       http://$host:$port/
   URLs as    ${public_url:-the address in the browser}
   Gateway    http://$upstream${gateway_pid:+  (log: $run/gateway.log)}
-  Serving    ${dirs[*]:-(as the gateway is configured)}
+  $dirs_label  ${dirs[*]:-(none)}
   Public     ${public[*]:-$public_note}
 
   Ctrl-C stops nginx${gateway_pid:+ and the gateway}.
