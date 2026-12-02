@@ -519,8 +519,10 @@ mod tests {
             panic!()
         };
         let values: Vec<i16> = bytes[..12]
-            .chunks_exact(2)
-            .map(|b| i16::from_be_bytes([b[0], b[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_be_bytes(*b))
             .collect();
         assert_eq!(values, vec![1, 2, 3, 4, 5, 6]);
         let x = &ds.arrays["x"];

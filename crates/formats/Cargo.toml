@@ -13,10 +13,8 @@ chrono.workspace = true
 grib.workspace = true
 hdf5.workspace = true
 hdf5-sys.workspace = true
-indexmap.workspace = true
 moka.workspace = true
 serde_json.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
