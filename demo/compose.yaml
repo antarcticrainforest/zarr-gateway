@@ -1,0 +1,39 @@
+# The demo in a container, to try things out:
+#
+#   DATA=$HOME/data docker compose -f demo/compose.yaml up --build
+#
+# then open http://localhost:8080/. Settings, best kept in demo/.env so that
+# `docker compose down` and friends find them too:
+#
+#   DATA   absolute path of the directory to serve, read-only. It appears at
+#          the same path inside the container, so paths typed into the page
+#          and paths inside kerchunk references work unchanged (references
+#          may only point to files under DATA).
+#   PORT   the port on this machine [8080]
+#   BIND   the address on this machine [127.0.0.1]; 0.0.0.0 lets others in,
+#          and the page hands out links to everything under DATA
+#
+# Same with `podman compose`. Files must be readable by others (the
+# container runs as uid 10001).
+
+name: zarr-gateway-demo
+
+services:
+  demo:
+    build:
+      context: ..
+      dockerfile: demo/Dockerfile
+    image: zarr-gateway-demo
+    ports:
+      - "${BIND:-127.0.0.1}:${PORT:-8080}:8080"
+    command: ["${DATA}"]
+    environment:
+      ZG_DEMO_OPEN: "http://localhost:${PORT:-8080}/"
+    volumes:
+      - "${DATA:?set DATA to the absolute path of the directory to serve}:${DATA}:ro"
+      # Downloads (gridlook, metadata view), the link key and the logs.
+      - state:/app/demo/run
+    restart: unless-stopped
+
+volumes:
+  state:

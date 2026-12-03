@@ -39,6 +39,31 @@ against pinned SHA-256 hashes:
 - `@freva-org/data-inspector` 2610.1.1 from npm, for the metadata view
   waterpark uses.
 
+## In Docker
+
+To try it without nginx on your machine:
+
+```console
+$ echo "DATA=$HOME/data" > demo/.env
+$ docker compose -f demo/compose.yaml up --build
+```
+
+or `just demo-docker ~/data`, then open <http://localhost:8080/>.
+
+- `DATA` is mounted read-only **at the same path** inside the container,
+  so you type the same paths as on your machine, and kerchunk references
+  work unchanged as long as the files they point to lie under `DATA`.
+- `PORT` (8080) and `BIND` (127.0.0.1; `0.0.0.0` lets others in) go into
+  `demo/.env` too. Keeping the settings there means `docker compose down`
+  and friends find them.
+- The first build takes a few minutes: HDF5 is compiled from source. The
+  first start downloads gridlook and the metadata view into a volume, so
+  later starts work offline.
+- The container runs as uid 10001, so the files must be readable by others.
+- `docker compose -f demo/compose.yaml down` stops it; `down -v` also
+  deletes the volume with the downloads and the link key. `podman compose`
+  works with the same file.
+
 ## What the page does
 
 For a file under a `--public` prefix it hands out the plain URL, which
@@ -202,4 +227,5 @@ on the gateway's host, which need not exist where the page runs.
 | `gateway.toml` | the gateway's settings for the demo: links and encoding |
 | `ui/` | the page: `index.html`, `app.js`, `app.css` |
 | `systemd/` | units, config and env file for the gateway and the page on different hosts |
+| `Dockerfile`, `compose.yaml` | the demo in a container |
 | `run/` | created on start, not in git: rendered config, logs, downloads, link key |

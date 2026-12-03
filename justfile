@@ -86,6 +86,11 @@ link config file days="7": release
 demo +args: release
     demo/run.sh "$@"
 
+# The demo in Docker, serving the files under DATA (see demo/README.md)
+[group('run')]
+demo-docker data port="8080":
+    DATA={{quote(absolute_path(data))}} PORT={{port}} docker compose -f demo/compose.yaml up --build
+
 # Like serve, but rebuild and restart on changes to code or the portal page (needs watchexec)
 [group('run')]
 [positional-arguments]

@@ -55,7 +55,8 @@ Options:
   -h, --help               show this help
 
 Environment: ZG_DEMO_RUN (state directory, default demo/run),
-ZG_DEMO_NGINX (nginx binary), ZG_DEMO_BIN (gateway binary).
+ZG_DEMO_NGINX (nginx binary), ZG_DEMO_BIN (gateway binary), ZG_DEMO_OPEN
+(the address to print, e.g. a container's published port).
 EOF
 }
 
@@ -253,7 +254,7 @@ esac
 cat <<EOF
 
   zarr-gateway demo
-  Open       http://$host:$port/
+  Open       ${ZG_DEMO_OPEN:-http://$host:$port/}
   URLs as    ${public_url:-the address in the browser}
   Gateway    http://$upstream${gateway_pid:+  (log: $run/gateway.log)}
   $dirs_label  ${dirs[*]:-(none)}
@@ -263,4 +264,18 @@ cat <<EOF
 
 EOF
 
-"$nginx" -p "$run" -c "$run/nginx.conf" -e stderr
+# nginx in the background and `wait` for it: a waiting shell runs its traps
+# at once, so a stop signal (docker stop, systemctl stop, Ctrl-C) reaches
+# nginx and the gateway even when this script is a container's first process.
+"$nginx" -p "$run" -c "$run/nginx.conf" -e stderr &
+nginx_pid=$!
+stopping=false
+trap 'stopping=true; kill "$nginx_pid" 2>/dev/null || true' INT TERM
+status=0
+wait "$nginx_pid" || status=$?
+if $stopping; then
+    wait "$nginx_pid" 2>/dev/null || true
+    exit 0
+fi
+# nginx ended on its own: pass its status on, so a supervisor restarts it.
+exit "$status"

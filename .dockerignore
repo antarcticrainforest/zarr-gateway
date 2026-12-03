@@ -1,0 +1,9 @@
+# What the demo image does not need: build output, local state, test data.
+target/
+.git/
+.venv/
+demo/run/
+demo/data/
+tests/conformance/fixtures/
+bench/data/
+**/__pycache__/

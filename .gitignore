@@ -5,3 +5,5 @@ __pycache__/
 *.pyc
 result
 /demo/run/
+/demo/data/
+/demo/.env
