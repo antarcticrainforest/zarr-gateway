@@ -10,5 +10,6 @@ requests
 pytest
 eccodes
 kerchunk
-scipy
 fastparquet
+scipy
+cfgrib
