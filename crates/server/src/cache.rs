@@ -17,8 +17,11 @@ use zarr_gateway_formats::file::FileIdentity;
 /// How long a description is trusted before the file is `stat`ed again.
 const REVALIDATE_AFTER: Duration = Duration::from_secs(5);
 
-/// Most datasets kept at once.
-const CAPACITY: usize = 512;
+/// Most datasets kept at once; each keeps its file open, so also no more
+/// than a quarter of the files the process may have open.
+fn capacity() -> usize {
+    zarr_gateway_formats::file::open_file_budget(512) as usize
+}
 
 pub struct Loaded {
     pub identity: FileIdentity,
@@ -107,7 +110,7 @@ impl DatasetCache {
         let dataset = zarr_gateway_formats::open_with(path, &(self.allow_for)(path))?;
         let loaded = Arc::new(Loaded::new(identity, dataset, &self.encoding));
         let mut entries = self.entries.lock();
-        if entries.len() >= CAPACITY {
+        if entries.len() >= capacity() {
             // Drop the entry checked longest ago.
             if let Some(oldest) = entries
                 .iter()

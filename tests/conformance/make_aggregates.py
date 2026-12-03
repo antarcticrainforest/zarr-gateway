@@ -5,6 +5,8 @@ era5/   one directory per variable, contiguous netCDF4, 2025 has 11 months;
 zlib/   compressed, 12 months per chunk (11 in 2025), each year in its own
         time units, with time bounds
 gap/    zmla misses June 2024, which tas has
+cmor/   one directory per variable, time bounds in every file, as CMOR
+        writes them (the same bounds in both directories)
 public/ two years under the public prefix
 """
 
@@ -55,5 +57,8 @@ for year in (2023, 2024, 2025):
     write(f"{out}/gap/tas/tas_{year}.nc", "tas", ("time", "lat", "lon"), year, months)
     write(f"{out}/gap/zmla/zmla_{year}.nc", "zmla", ("time", "lat", "lon"), year,
           [m for m in months if not (year == 2024 and m == 6)])
+    for var in ("pr", "tas"):
+        write(f"{out}/cmor/{var}/{var}_{year}.nc", var, ("time", "lat", "lon"), year, months,
+              units="days since 1949-12-01", bounds=True)
 for year in (2023, 2024):
     write(f"{out}/public/tas_{year}.nc", "tas", ("time", "lat", "lon"), year, full, chunked(1))

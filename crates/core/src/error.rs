@@ -33,6 +33,17 @@ impl Error {
         Error::Corrupt(msg.to_string())
     }
 
+    /// Whether the process (or the system) has no file handles left, as
+    /// our own reads report it (EMFILE, ENFILE) or as HDF5 does.
+    pub fn is_out_of_files(&self) -> bool {
+        match self {
+            // EMFILE and ENFILE on Linux and macOS.
+            Error::Io(e) => matches!(e.raw_os_error(), Some(23 | 24)),
+            Error::Other(msg) => msg.contains("Too many open files"),
+            _ => false,
+        }
+    }
+
     pub fn other(msg: impl fmt::Display) -> Self {
         Error::Other(msg.to_string())
     }

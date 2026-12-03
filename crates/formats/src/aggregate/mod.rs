@@ -27,7 +27,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use zarr_gateway_core::{Array, ArraySource, Dataset, Encoding, Error, Filter, Result};
+use sha2::{Digest, Sha256};
+use zarr_gateway_core::{Array, ArraySource, DType, Dataset, Encoding, Error, Filter, Result};
 
 use crate::file::FileIdentity;
 use crate::kerchunk::{parse_dtype, parse_fill};
@@ -90,27 +91,54 @@ pub struct Problem {
     pub reason: String,
 }
 
-/// Every problem found, not just the first.
+/// Most problems kept; the rest are only counted.
+pub const MAX_PROBLEMS: usize = 1000;
+
+/// Every problem found (the first `MAX_PROBLEMS`, and how many more).
 #[derive(Clone, Debug, Default)]
-pub struct Problems(pub Vec<Problem>);
+pub struct Problems {
+    pub list: Vec<Problem>,
+    /// Found beyond `MAX_PROBLEMS`.
+    pub more: usize,
+}
 
 impl Problems {
+    /// One problem of no single file.
+    pub fn one(reason: impl Into<String>) -> Self {
+        let mut problems = Problems::default();
+        problems.general(reason);
+        problems
+    }
+
+    fn push(&mut self, problem: Problem) {
+        if self.list.len() < MAX_PROBLEMS {
+            self.list.push(problem);
+        } else {
+            self.more += 1;
+        }
+    }
+
     fn file(&mut self, path: &Path, reason: impl Into<String>) {
-        self.0.push(Problem {
+        self.push(Problem {
             file: Some(path.to_path_buf()),
             reason: reason.into(),
         });
     }
 
     fn general(&mut self, reason: impl Into<String>) {
-        self.0.push(Problem {
+        self.push(Problem {
             file: None,
             reason: reason.into(),
         });
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.list.is_empty() && self.more == 0
+    }
+
+    /// All problems found, kept or not.
+    pub fn len(&self) -> usize {
+        self.list.len() + self.more
     }
 
     /// `Err` with the problems so far, if there are any.
@@ -126,7 +154,7 @@ impl Problems {
 impl fmt::Display for Problems {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const SHOWN: usize = 20;
-        for (i, p) in self.0.iter().take(SHOWN).enumerate() {
+        for (i, p) in self.list.iter().take(SHOWN).enumerate() {
             if i > 0 {
                 writeln!(f)?;
             }
@@ -135,8 +163,8 @@ impl fmt::Display for Problems {
                 None => write!(f, "{}", p.reason)?,
             }
         }
-        if self.0.len() > SHOWN {
-            write!(f, "\nand {} more", self.0.len() - SHOWN)?;
+        if self.len() > SHOWN {
+            write!(f, "\nand {} more", self.len() - SHOWN)?;
         }
         Ok(())
     }
@@ -328,13 +356,135 @@ impl Input {
             path: path.to_path_buf(),
             size: identity.size,
             mtime_ns: identity.mtime_ns as i64,
-            dataset: open_input(&resolved)?,
+            dataset: source::open_input_retrying(&resolved)?,
         })
     }
 }
 
-/// Read every file and join them. `progress` is called with the number of
-/// files read so far.
+/// What the checks need of one array of one file.
+#[derive(Clone, Debug)]
+struct ArrayInfo {
+    dims: Vec<String>,
+    shape: Vec<u64>,
+    chunks: Vec<u64>,
+    dtype: DType,
+    /// In its Zarr form, where NaN equals NaN.
+    fill: Value,
+    attrs: Map<String, Value>,
+    encoding: Option<Encoding>,
+    /// SHA-256 of the values (little-endian), for arrays without the joined
+    /// dimension of at most `COMPARE_LIMIT` bytes.
+    fingerprint: Option<[u8; 32]>,
+}
+
+/// The bounds of the joined coordinate in one file, as stored.
+struct Bounds {
+    name: String,
+    /// Values per step, usually 2.
+    width: usize,
+    /// Row by row.
+    values: Vec<f64>,
+}
+
+/// What the checks need of one file. Taken while the file is open, so that
+/// a build keeps one file open at a time, whatever their number.
+pub struct Summary {
+    path: PathBuf,
+    size: u64,
+    mtime_ns: i64,
+    attrs: Map<String, Value>,
+    warnings: Vec<String>,
+    arrays: indexmap::IndexMap<String, ArrayInfo>,
+    /// Values of the joined coordinate, as stored.
+    times: Vec<f64>,
+    units: Option<String>,
+    calendar: Option<String>,
+    bounds: Option<Bounds>,
+}
+
+fn read_values(array: &Array) -> Result<Vec<f64>> {
+    read_array(array).and_then(|raw| to_f64s(&raw, &array.dtype))
+}
+
+impl Summary {
+    /// Summarise an opened file; `Err` says why it cannot be joined.
+    pub fn of(input: &Input, dim: &str) -> std::result::Result<Self, String> {
+        let arrays = &input.dataset.arrays;
+        let coord = match arrays.get(dim) {
+            None if arrays.values().any(|a| a.dims.iter().any(|d| d == dim)) => {
+                return Err(format!("has no coordinate variable {dim}"));
+            }
+            None => return Err(format!("has no dimension {dim}")),
+            Some(c) if c.dims.len() != 1 || c.dims[0] != dim => {
+                return Err(format!(
+                    "coordinate {dim} has dimensions {}, expected ({dim})",
+                    dims_text(&c.dims)
+                ));
+            }
+            Some(c) => c,
+        };
+        let times = read_values(coord).map_err(|e| format!("cannot read {dim}: {e}"))?;
+        let bounds = match attr_str(&coord.attrs, "bounds")
+            .or_else(|| attr_str(&coord.attrs, "climatology"))
+            .and_then(|name| arrays.get(name))
+        {
+            None => None,
+            Some(b) => match b.shape.as_slice() {
+                [n, w] if *n == times.len() as u64 && b.dims[0] == dim => Some(Bounds {
+                    name: b.name.clone(),
+                    width: *w as usize,
+                    values: read_values(b).map_err(|e| format!("cannot read {}: {e}", b.name))?,
+                }),
+                _ => {
+                    return Err(format!(
+                        "{}, the bounds of {dim}, has shape {:?}, expected [{}, n]",
+                        b.name,
+                        b.shape,
+                        times.len()
+                    ));
+                }
+            },
+        };
+        let mut infos = indexmap::IndexMap::new();
+        for (name, a) in arrays {
+            let small = a.dtype.size * a.shape.iter().product::<u64>() as usize <= COMPARE_LIMIT;
+            let fingerprint = if !a.dims.iter().any(|d| d == dim) && small {
+                let raw = read_array(a).map_err(|e| format!("cannot read {name}: {e}"))?;
+                Some(Sha256::digest(&raw).into())
+            } else {
+                None
+            };
+            infos.insert(
+                name.clone(),
+                ArrayInfo {
+                    dims: a.dims.clone(),
+                    shape: a.shape.clone(),
+                    chunks: a.chunks.clone(),
+                    dtype: a.dtype,
+                    fill: a.fill_value.to_json(),
+                    attrs: a.attrs.clone(),
+                    encoding: a.source.native_encoding(),
+                    fingerprint,
+                },
+            );
+        }
+        Ok(Summary {
+            path: input.path.clone(),
+            size: input.size,
+            mtime_ns: input.mtime_ns,
+            attrs: input.dataset.attrs.clone(),
+            warnings: input.dataset.warnings.clone(),
+            arrays: infos,
+            times,
+            units: attr_str(&coord.attrs, "units").map(str::to_string),
+            calendar: attr_str(&coord.attrs, "calendar").map(str::to_string),
+            bounds,
+        })
+    }
+}
+
+/// Read every file and join them. Each file is closed again before the
+/// next is opened. `progress` is called with the number of files read.
 pub fn build(
     files: &[PathBuf],
     options: &Options,
@@ -354,16 +504,36 @@ pub fn build(
         }
     }
     sorted.dedup();
-    let mut inputs = Vec::with_capacity(sorted.len());
+    let mut summaries = Vec::with_capacity(sorted.len());
     for (i, path) in sorted.into_iter().enumerate() {
-        match Input::read(path, allow) {
-            Ok(input) => inputs.push(input),
-            Err(e) => problems.file(path, e.to_string()),
+        let summary = Input::read(path, allow)
+            .map_err(|e| e.to_string())
+            .and_then(|input| Summary::of(&input, &options.concat_dim));
+        match summary {
+            Ok(summary) => summaries.push(summary),
+            Err(reason) => problems.file(path, reason),
         }
         progress(i + 1);
     }
     problems.check()?;
-    build_from(inputs, options)
+    join(summaries, options)
+}
+
+/// Join already opened inputs (sorted by path, as [`build`] does).
+pub fn build_from(
+    inputs: Vec<Input>,
+    options: &Options,
+) -> std::result::Result<Aggregate, Problems> {
+    let mut problems = Problems::default();
+    let mut summaries = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        match Summary::of(&input, &options.concat_dim) {
+            Ok(summary) => summaries.push(summary),
+            Err(reason) => problems.file(&input.path, reason),
+        }
+    }
+    problems.check()?;
+    join(summaries, options)
 }
 
 fn attr_str<'a>(attrs: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -382,65 +552,55 @@ fn some_of(items: &[String]) -> String {
     }
 }
 
-/// The time values of one file, in the units of the aggregate.
-struct FileTimes {
-    values: Vec<f64>,
-    units: Option<TimeUnits>,
+/// Whether two worked-out values are the same, allowing for the rounding
+/// of a unit conversion.
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
 }
 
-/// Join already opened inputs (sorted by path, as [`build`] does).
-pub fn build_from(
-    inputs: Vec<Input>,
-    options: &Options,
-) -> std::result::Result<Aggregate, Problems> {
+/// Steps `first..=last` of a pair of files, counted.
+#[derive(Clone, Copy)]
+struct Clash {
+    count: u64,
+    first: u64,
+    last: u64,
+}
+
+/// Count `p` into the clash of files `pair`.
+fn clash(
+    clashes: &mut std::collections::BTreeMap<(usize, usize), Clash>,
+    pair: (usize, usize),
+    p: u64,
+) {
+    clashes
+        .entry(pair)
+        .and_modify(|c| {
+            c.count += 1;
+            c.last = p;
+        })
+        .or_insert(Clash {
+            count: 1,
+            first: p,
+            last: p,
+        });
+}
+
+/// Join file summaries (sorted by path).
+fn join(summaries: Vec<Summary>, options: &Options) -> std::result::Result<Aggregate, Problems> {
     let dim = options.concat_dim.as_str();
     let mut problems = Problems::default();
-    if inputs.is_empty() {
+    if summaries.is_empty() {
         problems.general("no files given");
         return Err(problems);
     }
-
-    // The joined coordinate of every file.
-    let mut raw_times: Vec<Option<Vec<f64>>> = Vec::with_capacity(inputs.len());
-    for input in &inputs {
-        let arrays = &input.dataset.arrays;
-        let found = match arrays.get(dim) {
-            None if arrays.values().any(|a| a.dims.iter().any(|d| d == dim)) => {
-                Err(format!("has no coordinate variable {dim}"))
-            }
-            None => Err(format!("has no dimension {dim}")),
-            Some(c) if c.dims.len() != 1 || c.dims[0] != dim => Err(format!(
-                "coordinate {dim} has dimensions {}, expected ({dim})",
-                dims_text(&c.dims)
-            )),
-            Some(c) => read_array(c)
-                .and_then(|raw| to_f64s(&raw, &c.dtype))
-                .map_err(|e| format!("cannot read {dim}: {e}")),
-        };
-        match found {
-            Ok(values) => raw_times.push(Some(values)),
-            Err(reason) => {
-                problems.file(&input.path, reason);
-                raw_times.push(None);
-            }
-        }
-    }
-    problems.check()?;
+    let first = &summaries[0];
 
     // Units: the first file's. Converted only where files differ.
-    let first = &inputs[0];
-    let coord0 = &first.dataset.arrays[dim];
-    let units_of = |input: &Input| {
-        let attrs = &input.dataset.arrays[dim].attrs;
-        (
-            attr_str(attrs, "units").map(str::to_string),
-            attr_str(attrs, "calendar").map(str::to_string),
-        )
-    };
+    let units_of = |s: &Summary| (s.units.clone(), s.calendar.clone());
     let (units0, calendar0) = units_of(first);
-    let same_units = inputs
+    let same_units = summaries
         .iter()
-        .all(|i| units_of(i) == (units0.clone(), calendar0.clone()));
+        .all(|s| units_of(s) == (units0.clone(), calendar0.clone()));
     let parse = |units: &Option<String>,
                  calendar: &Option<String>|
      -> std::result::Result<TimeUnits, String> {
@@ -451,19 +611,21 @@ pub fn build_from(
     let target = units0
         .as_ref()
         .and_then(|_| parse(&units0, &calendar0).ok());
-    let mut times: Vec<FileTimes> = Vec::with_capacity(inputs.len());
-    for (input, values) in inputs.iter().zip(raw_times) {
-        let values = values.unwrap_or_default();
-        let (units, calendar) = units_of(input);
+    // Per file: its own units, and its times in the aggregate's units.
+    let mut own_units: Vec<Option<TimeUnits>> = Vec::with_capacity(summaries.len());
+    let mut times: Vec<Vec<f64>> = Vec::with_capacity(summaries.len());
+    for s in &summaries {
+        let (units, calendar) = units_of(s);
         let own = parse(&units, &calendar).ok();
         if same_units {
-            times.push(FileTimes { values, units: own });
+            times.push(s.times.clone());
+            own_units.push(own);
             continue;
         }
-        let (Some(target), Ok(own)) = (&target, parse(&units, &calendar)) else {
+        let (Some(target), Some(own)) = (&target, own) else {
             let shown = |u: &Option<String>| u.clone().unwrap_or_else(|| "no units".into());
             problems.file(
-                &input.path,
+                &s.path,
                 format!(
                     "{dim} is in {}, {} in {}; these cannot be converted",
                     shown(&units),
@@ -471,11 +633,13 @@ pub fn build_from(
                     first.path.display()
                 ),
             );
+            times.push(Vec::new());
+            own_units.push(None);
             continue;
         };
         if own.calendar != target.calendar {
             problems.file(
-                &input.path,
+                &s.path,
                 format!(
                     "calendar {}, but {} in {}",
                     own.calendar,
@@ -483,35 +647,39 @@ pub fn build_from(
                     first.path.display()
                 ),
             );
-            continue;
         }
-        let converted: Option<Vec<f64>> = values.iter().map(|&v| own.convert(v, target)).collect();
-        match converted {
-            Some(values) => times.push(FileTimes {
-                values,
-                units: Some(own),
-            }),
-            None => problems.file(
-                &input.path,
-                format!(
-                    "{dim} in {} cannot be converted to {} (months and years have no fixed length)",
-                    units.unwrap_or_default(),
-                    units0.clone().unwrap_or_default()
-                ),
-            ),
+        match s
+            .times
+            .iter()
+            .map(|&v| own.convert(v, target))
+            .collect::<Option<Vec<f64>>>()
+        {
+            Some(values) => times.push(values),
+            None => {
+                problems.file(
+                    &s.path,
+                    format!(
+                        "{dim} in {} cannot be converted to {} (months and years have no fixed length)",
+                        units.unwrap_or_default(),
+                        units0.clone().unwrap_or_default()
+                    ),
+                );
+                times.push(Vec::new());
+            }
         }
+        own_units.push(Some(own));
     }
     problems.check()?;
     let show = |v: f64| match &target {
         Some(t) => t.format(v),
         None => format!("{v}"),
     };
-    for (input, t) in inputs.iter().zip(&times) {
-        if let Some(v) = t.values.iter().find(|v| !v.is_finite()) {
-            problems.file(&input.path, format!("{dim} has the value {v}"));
-        } else if let Some(w) = t.values.windows(2).find(|w| w[1] <= w[0]) {
+    for (s, t) in summaries.iter().zip(&times) {
+        if let Some(v) = t.iter().find(|v| !v.is_finite()) {
+            problems.file(&s.path, format!("{dim} has the value {v}"));
+        } else if let Some(w) = t.windows(2).find(|w| w[1] <= w[0]) {
             problems.file(
-                &input.path,
+                &s.path,
                 format!(
                     "{dim} is not increasing: {} follows {}",
                     show(w[1]),
@@ -523,23 +691,31 @@ pub fn build_from(
     problems.check()?;
 
     // The joined axis and where each file's steps go.
-    let mut axis: Vec<f64> = times
-        .iter()
-        .flat_map(|t| t.values.iter().copied())
-        .collect();
+    let mut axis: Vec<f64> = times.iter().flatten().copied().collect();
     axis.sort_by(f64::total_cmp);
     axis.dedup();
     let place = |v: f64| axis.binary_search_by(|a| a.total_cmp(&v)).unwrap_or(0) as u64;
     let positions: Vec<Vec<u64>> = times
         .iter()
-        .map(|t| t.values.iter().map(|&v| place(v)).collect())
+        .map(|t| t.iter().map(|&v| place(v)).collect())
         .collect();
+    let span = |first: u64, last: u64| {
+        if first == last {
+            show(axis[first as usize])
+        } else {
+            format!(
+                "{} to {}",
+                show(axis[first as usize]),
+                show(axis[last as usize])
+            )
+        }
+    };
 
     // Which arrays there are, in the order they are first seen.
     let mut names: Vec<String> = Vec::new();
     let mut holders: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, input) in inputs.iter().enumerate() {
-        for name in input.dataset.arrays.keys() {
+    for (i, s) in summaries.iter().enumerate() {
+        for name in s.arrays.keys() {
             let h = holders.entry(name.clone()).or_default();
             if h.is_empty() {
                 names.push(name.clone());
@@ -547,37 +723,49 @@ pub fn build_from(
             h.push(i);
         }
     }
-    let bounds = attr_str(&coord0.attrs, "bounds")
-        .or_else(|| attr_str(&coord0.attrs, "climatology"))
-        .filter(|b| holders.contains_key(*b))
-        .map(str::to_string);
-    let convert_bounds = !same_units && bounds.is_some();
+    // The bounds of the joined coordinate belong to the axis: one value per
+    // step, from whichever files have it.
+    let bounds_name = summaries
+        .iter()
+        .find_map(|s| s.bounds.as_ref().map(|b| b.name.clone()));
     let joined = |name: &str| -> bool {
         let h = holders[name][0];
-        inputs[h].dataset.arrays[name].dims.iter().any(|d| d == dim)
+        summaries[h].arrays[name].dims.iter().any(|d| d == dim)
     };
 
     // Every joined variable covers every step exactly once.
     let mut gap_files: HashSet<usize> = HashSet::new();
     for name in &names {
-        if name == dim || !joined(name) {
+        if name == dim || Some(name) == bounds_name.as_ref() || !joined(name) {
             continue;
         }
         let mut covered: Vec<Option<usize>> = vec![None; axis.len()];
+        let mut clashes = std::collections::BTreeMap::new();
         for &i in &holders[name] {
             for &p in &positions[i] {
                 match covered[p as usize] {
-                    Some(other) => problems.file(
-                        &inputs[i].path,
-                        format!(
-                            "{name} at {} is also in {}",
-                            show(axis[p as usize]),
-                            inputs[other].path.display()
-                        ),
-                    ),
+                    Some(other) => clash(&mut clashes, (i, other), p),
                     None => covered[p as usize] = Some(i),
                 }
             }
+        }
+        for ((i, other), c) in clashes {
+            let what = if c.count == positions[i].len() as u64 {
+                format!(
+                    "all {} steps of {name} ({})",
+                    c.count,
+                    span(c.first, c.last)
+                )
+            } else if c.count == 1 {
+                format!("1 step of {name} ({})", span(c.first, c.last))
+            } else {
+                format!("{} steps of {name} ({})", c.count, span(c.first, c.last))
+            };
+            let verb = if c.count == 1 { "is" } else { "are" };
+            problems.file(
+                &summaries[i].path,
+                format!("{what} {verb} also in {}", summaries[other].path.display()),
+            );
         }
         let missing: Vec<u64> = (0..axis.len() as u64)
             .filter(|&p| covered[p as usize].is_none())
@@ -592,26 +780,30 @@ pub fn build_from(
                 let ps = &positions[i];
                 !ps.is_empty() && ps[0] < p && p < ps[ps.len() - 1]
             });
+            let step = show(axis[p as usize]);
             match by_file.iter_mut().find(|(o, _)| *o == owner) {
-                Some((_, steps)) => steps.push(show(axis[p as usize])),
-                None => by_file.push((owner, vec![show(axis[p as usize])])),
+                Some((_, steps)) if steps.len() < 4 => steps.push(step),
+                Some((_, steps)) => steps.push(String::new()),
+                None => by_file.push((owner, vec![step])),
             }
         }
         for (owner, steps) in by_file {
+            let named: Vec<String> = steps.iter().filter(|s| !s.is_empty()).cloned().collect();
+            let listed = if steps.len() > named.len() {
+                format!("{} and {} more", named[..3].join(", "), steps.len() - 3)
+            } else {
+                some_of(&named)
+            };
             match owner {
                 Some(i) => {
                     gap_files.insert(i);
                     problems.file(
-                        &inputs[i].path,
-                        format!(
-                            "has no {name} for {}, which other files have",
-                            some_of(&steps)
-                        ),
-                    )
+                        &summaries[i].path,
+                        format!("has no {name} for {listed}, which other files have"),
+                    );
                 }
                 None => problems.general(format!(
-                    "no file has {name} for {}, which other files have",
-                    some_of(&steps)
+                    "no file has {name} for {listed}, which other files have"
                 )),
             }
         }
@@ -623,7 +815,7 @@ pub fn build_from(
         }
         if let Some(w) = ps.windows(2).find(|w| w[1] != w[0] + 1) {
             problems.file(
-                &inputs[i].path,
+                &summaries[i].path,
                 format!(
                     "its {dim} steps are not consecutive: {} from another file lies between {} and {}",
                     show(axis[w[0] as usize + 1]),
@@ -637,10 +829,10 @@ pub fn build_from(
 
     let mut warnings: Vec<String> = Vec::new();
     let mut seen_warnings: HashSet<String> = HashSet::new();
-    for input in &inputs {
-        for w in &input.dataset.warnings {
+    for s in &summaries {
+        for w in &s.warnings {
             if seen_warnings.insert(w.clone()) {
-                warnings.push(format!("{}: {w}", input.path.display()));
+                warnings.push(format!("{}: {w}", s.path.display()));
             }
         }
     }
@@ -649,24 +841,56 @@ pub fn build_from(
     for name in &names {
         let hs = &holders[name];
         let h0 = hs[0];
-        let a0 = &inputs[h0].dataset.arrays[name];
-        let path0 = &inputs[h0].path;
+        let a0 = &summaries[h0].arrays[name];
+        let path0 = &summaries[h0].path;
 
         if name == dim {
-            arrays.push(values_spec(a0, &[axis.clone()], vec![axis.len() as u64]));
+            arrays.push(values_spec(
+                name,
+                a0,
+                &[axis.clone()],
+                vec![axis.len() as u64],
+            ));
             continue;
         }
-        if convert_bounds && Some(name) == bounds.as_ref() {
+        if Some(name) == bounds_name.as_ref() {
             match joined_bounds(
                 name,
-                &inputs,
-                &times,
+                &summaries,
+                &own_units,
                 &positions,
                 axis.len(),
                 target.as_ref(),
+                same_units,
             ) {
-                Ok((columns, shape)) => arrays.push(values_spec(a0, &columns, shape)),
-                Err((i, reason)) => problems.file(&inputs[i].path, reason),
+                Ok((columns, shape, clashes, gaps)) => {
+                    for ((i, other), c) in clashes {
+                        let steps = if c.count == 1 {
+                            span(c.first, c.last)
+                        } else {
+                            format!("{} steps ({})", c.count, span(c.first, c.last))
+                        };
+                        problems.file(
+                            &summaries[i].path,
+                            format!(
+                                "{name} for {steps} differs from {}",
+                                summaries[other].path.display()
+                            ),
+                        );
+                    }
+                    if !gaps.is_empty() {
+                        let steps: Vec<String> =
+                            gaps.iter().take(4).map(|&p| show(axis[p])).collect();
+                        let listed = if gaps.len() > 3 {
+                            format!("{} and {} more", steps[..3].join(", "), gaps.len() - 3)
+                        } else {
+                            steps.join(", ")
+                        };
+                        problems.general(format!("no file has {name} for {listed}"));
+                    }
+                    arrays.push(values_spec(name, a0, &columns, shape));
+                }
+                Err((i, reason)) => problems.file(&summaries[i].path, reason),
             }
             continue;
         }
@@ -676,10 +900,18 @@ pub fn build_from(
         let axis_index = a0.dims.iter().position(|d| d == dim);
         let mut attrs = a0.attrs.clone();
         let mut dropped: Vec<String> = Vec::new();
-        let mut encoding = a0.source.native_encoding();
+        let mut encoding = a0.encoding.clone();
+        let other_dims = |shape: &[u64]| -> Vec<u64> {
+            shape
+                .iter()
+                .enumerate()
+                .filter(|(d, _)| Some(*d) != axis_index)
+                .map(|(_, s)| *s)
+                .collect()
+        };
         for &i in &hs[1..] {
-            let a = &inputs[i].dataset.arrays[name];
-            let path = &inputs[i].path;
+            let a = &summaries[i].arrays[name];
+            let path = &summaries[i].path;
             if a.dims != a0.dims {
                 problems.file(
                     path,
@@ -692,14 +924,6 @@ pub fn build_from(
                 );
                 continue;
             }
-            let other_dims = |shape: &[u64]| -> Vec<u64> {
-                shape
-                    .iter()
-                    .enumerate()
-                    .filter(|(d, _)| Some(*d) != axis_index)
-                    .map(|(_, s)| *s)
-                    .collect()
-            };
             if other_dims(&a.shape) != other_dims(&a0.shape) {
                 problems.file(
                     path,
@@ -722,14 +946,13 @@ pub fn build_from(
                     ),
                 );
             }
-            // In their Zarr form, where NaN equals NaN.
-            if a.fill_value.to_json() != a0.fill_value.to_json() {
+            if a.fill != a0.fill {
                 problems.file(
                     path,
                     format!(
                         "{name} has fill value {}, but {} in {}",
-                        a.fill_value.to_json(),
-                        a0.fill_value.to_json(),
+                        a.fill,
+                        a0.fill,
                         path0.display()
                     ),
                 );
@@ -768,24 +991,19 @@ pub fn build_from(
                 );
             }
             if a.dtype != a0.dtype
-                || !matches!((&encoding, a.source.native_encoding()),
-                             (Some(x), Some(y)) if same_decoding(x, &y))
+                || !matches!((&encoding, &a.encoding), (Some(x), Some(y)) if same_decoding(x, y))
             {
                 encoding = None;
             }
             if !is_joined
                 && a.shape == a0.shape
-                && a.dtype.size * a.shape.iter().product::<u64>() as usize <= COMPARE_LIMIT
+                && let (Some(x), Some(y)) = (a.fingerprint, a0.fingerprint)
+                && x != y
             {
-                match (read_array(a), read_array(a0)) {
-                    (Ok(x), Ok(y)) if x == y => {}
-                    (Ok(_), Ok(_)) => problems.file(
-                        path,
-                        format!("{name} differs from {name} in {}", path0.display()),
-                    ),
-                    (Err(e), _) => problems.file(path, format!("cannot read {name}: {e}")),
-                    (_, Err(e)) => problems.file(path0, format!("cannot read {name}: {e}")),
-                }
+                problems.file(
+                    path,
+                    format!("{name} differs from {name} in {}", path0.display()),
+                );
             }
         }
         if !dropped.is_empty() {
@@ -800,17 +1018,17 @@ pub fn build_from(
             shape: a0.shape.clone(),
             chunks: a0.chunks.clone(),
             dtype: a0.dtype.zarr_v2(),
-            fill_value: a0.fill_value.to_json(),
+            fill_value: a0.fill.clone(),
             attrs,
             encoding: encoding.as_ref().map(EncodingSpec::from),
             data: DataSpec::File { file: h0 },
         };
         if let Some(k) = axis_index {
             for &i in hs {
-                let a = &inputs[i].dataset.arrays[name];
+                let a = &summaries[i].arrays[name];
                 if a.shape.get(k) != Some(&(positions[i].len() as u64)) {
                     problems.file(
-                        &inputs[i].path,
+                        &summaries[i].path,
                         format!(
                             "{name} has {} steps along {dim}, but {dim} has {}",
                             a.shape.get(k).copied().unwrap_or(0),
@@ -824,7 +1042,7 @@ pub fn build_from(
             let mut counts: HashMap<u64, usize> = HashMap::new();
             for &i in hs {
                 *counts
-                    .entry(inputs[i].dataset.arrays[name].chunks[k])
+                    .entry(summaries[i].arrays[name].chunks[k])
                     .or_default() += 1;
             }
             let chunk = counts
@@ -842,16 +1060,16 @@ pub fn build_from(
     problems.check()?;
 
     // Global attributes: those all files agree on.
-    let mut attrs = first.dataset.attrs.clone();
-    attrs.retain(|k, v| inputs.iter().all(|i| i.dataset.attrs.get(k) == Some(v)));
+    let mut attrs = first.attrs.clone();
+    attrs.retain(|k, v| summaries.iter().all(|s| s.attrs.get(k) == Some(v)));
 
-    let files = inputs
+    let files = summaries
         .iter()
         .zip(&positions)
-        .map(|(input, ps)| InputFile {
-            path: input.path.clone(),
-            size: input.size,
-            mtime_ns: input.mtime_ns,
+        .map(|(s, ps)| InputFile {
+            path: s.path.clone(),
+            size: s.size,
+            mtime_ns: s.mtime_ns,
             start: ps.first().copied().unwrap_or(0),
             steps: ps.len() as u64,
         })
@@ -868,18 +1086,18 @@ pub fn build_from(
 }
 
 /// An array of worked-out values: type and attributes from `like`.
-fn values_spec(like: &Array, columns: &[Vec<f64>], shape: Vec<u64>) -> ArraySpec {
+fn values_spec(name: &str, like: &ArrayInfo, columns: &[Vec<f64>], shape: Vec<u64>) -> ArraySpec {
     let all: Vec<f64> = columns.iter().flatten().copied().collect();
     let dtype = values_dtype(&all, &like.dtype);
     let mut chunks = shape.clone();
     chunks[0] = shape[0].clamp(1, MAX_AXIS_CHUNK);
     ArraySpec {
-        name: like.name.clone(),
+        name: name.to_string(),
         dims: like.dims.clone(),
         shape,
         chunks,
         dtype: dtype.zarr_v2(),
-        fill_value: like.fill_value.to_json(),
+        fill_value: like.fill.clone(),
         attrs: like.attrs.clone(),
         encoding: Some(EncodingSpec::from(&Encoding::raw())),
         data: DataSpec::Values {
@@ -888,57 +1106,77 @@ fn values_spec(like: &Array, columns: &[Vec<f64>], shape: Vec<u64>) -> ArraySpec
     }
 }
 
-/// Values as columns (one per element of the last dimension) and the shape.
-type Columns = (Vec<Vec<f64>>, Vec<u64>);
+/// The joined bounds as columns and their shape, the pairs of files whose
+/// copies differ, and the steps no file has bounds for.
+type JoinedBounds = (
+    Vec<Vec<f64>>,
+    Vec<u64>,
+    std::collections::BTreeMap<(usize, usize), Clash>,
+    Vec<usize>,
+);
 
-/// The time bounds of every file in the aggregate's units, as columns.
+/// The bounds of the joined coordinate from every file that has them, in
+/// the aggregate's units. Copies of the same step must agree.
 fn joined_bounds(
     name: &str,
-    inputs: &[Input],
-    times: &[FileTimes],
+    summaries: &[Summary],
+    own_units: &[Option<TimeUnits>],
     positions: &[Vec<u64>],
     steps: usize,
     target: Option<&TimeUnits>,
-) -> std::result::Result<Columns, (usize, String)> {
+    same_units: bool,
+) -> std::result::Result<JoinedBounds, (usize, String)> {
     let mut columns: Vec<Vec<f64>> = Vec::new();
-    for (i, input) in inputs.iter().enumerate() {
-        let Some(a) = input.dataset.arrays.get(name) else {
-            return Err((i, format!("has no {name}, which other files have")));
-        };
-        let width = match a.shape.as_slice() {
-            [n, w] if *n == positions[i].len() as u64 => *w as usize,
-            _ => {
-                return Err((
-                    i,
-                    format!("{name} has shape {:?}, expected [steps, n]", a.shape),
-                ));
-            }
-        };
-        if columns.is_empty() {
-            columns = vec![vec![f64::NAN; steps]; width];
-        } else if columns.len() != width {
+    let mut owner: Vec<Option<usize>> = vec![None; steps];
+    let mut clashes = std::collections::BTreeMap::new();
+    for (i, s) in summaries.iter().enumerate() {
+        let Some(b) = &s.bounds else { continue };
+        if b.name != name {
             return Err((
                 i,
-                format!("{name} has {width} columns, other files {}", columns.len()),
+                format!("the time bounds are {}, but {name} in other files", b.name),
             ));
         }
-        let values = read_array(a)
-            .and_then(|raw| to_f64s(&raw, &a.dtype))
-            .map_err(|e| (i, format!("cannot read {name}: {e}")))?;
-        let (Some(own), Some(target)) = (&times[i].units, target) else {
-            return Err((i, format!("cannot convert {name}")));
+        if columns.is_empty() {
+            columns = vec![vec![f64::NAN; steps]; b.width];
+        } else if columns.len() != b.width {
+            return Err((
+                i,
+                format!(
+                    "{name} has {} columns, other files {}",
+                    b.width,
+                    columns.len()
+                ),
+            ));
+        }
+        let convert = |v: f64| -> Option<f64> {
+            if same_units {
+                return Some(v);
+            }
+            own_units[i].as_ref()?.convert(v, target?)
         };
         for (row, &p) in positions[i].iter().enumerate() {
+            let p = p as usize;
+            let mut differs = false;
             for (col, column) in columns.iter_mut().enumerate() {
-                let v = values[row * width + col];
-                column[p as usize] = own
-                    .convert(v, target)
+                let v = convert(b.values[row * b.width + col])
                     .ok_or_else(|| (i, format!("cannot convert {name}")))?;
+                match owner[p] {
+                    Some(_) if !close(column[p], v) => differs = true,
+                    Some(_) => {}
+                    None => column[p] = v,
+                }
+            }
+            match owner[p] {
+                Some(other) if differs => clash(&mut clashes, (i, other), p as u64),
+                Some(_) => {}
+                None => owner[p] = Some(i),
             }
         }
     }
+    let gaps: Vec<usize> = (0..steps).filter(|&p| owner[p].is_none()).collect();
     let shape = vec![steps as u64, columns.len() as u64];
-    Ok((columns, shape))
+    Ok((columns, shape, clashes, gaps))
 }
 
 impl Aggregate {

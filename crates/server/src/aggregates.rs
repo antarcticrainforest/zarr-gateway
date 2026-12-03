@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use zarr_gateway_core::{EncodingOptions, Result};
 use zarr_gateway_formats::Allow;
-use zarr_gateway_formats::aggregate::{Aggregate, Options, Problem, build};
+use zarr_gateway_formats::aggregate::{Aggregate, Options, Problems, build};
 use zarr_gateway_formats::file::FileIdentity;
 
 use crate::cache::Loaded;
@@ -100,7 +100,7 @@ enum Job {
         total: usize,
     },
     Failed {
-        problems: Vec<Problem>,
+        problems: Problems,
         total: usize,
         at: Instant,
     },
@@ -108,14 +108,8 @@ enum Job {
 
 /// Where an aggregate stands.
 pub enum Status {
-    Building {
-        read: usize,
-        total: usize,
-    },
-    Failed {
-        problems: Vec<Problem>,
-        total: usize,
-    },
+    Building { read: usize, total: usize },
+    Failed { problems: Problems, total: usize },
     Ready(Arc<Opened>),
     Unknown,
 }
@@ -316,13 +310,10 @@ impl Aggregates {
                 let options = Options { concat_dim };
                 let progress = |n: usize| read.store(n, Ordering::Relaxed);
                 match build(&files, &options, &worker.allow, &progress) {
-                    Ok(aggregate) => aggregate.write(&worker.path(&build_id)).map_err(|e| {
-                        vec![Problem {
-                            file: None,
-                            reason: format!("cannot store the aggregate: {e}"),
-                        }]
-                    }),
-                    Err(problems) => Err(problems.0),
+                    Ok(aggregate) => aggregate
+                        .write(&worker.path(&build_id))
+                        .map_err(|e| Problems::one(format!("cannot store the aggregate: {e}"))),
+                    Err(problems) => Err(problems),
                 }
             })
             .await;
@@ -342,7 +333,7 @@ impl Aggregates {
                 }
                 Err(e) => {
                     let reason = format!("building failed: {e}");
-                    jobs.insert(job_id, failed(vec![Problem { file: None, reason }]));
+                    jobs.insert(job_id, failed(Problems::one(reason)));
                 }
             }
         });

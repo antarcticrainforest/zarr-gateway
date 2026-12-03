@@ -31,12 +31,13 @@ struct Opened {
     checked: Mutex<Instant>,
 }
 
-/// Opened input files, shared by all aggregates.
+/// Opened input files, shared by all aggregates. Each keeps a file open,
+/// so there are never more than the process may have open.
 fn opened() -> &'static Cache<PathBuf, Arc<Opened>> {
     static CACHE: OnceLock<Cache<PathBuf, Arc<Opened>>> = OnceLock::new();
     CACHE.get_or_init(|| {
         Cache::builder()
-            .max_capacity(1024)
+            .max_capacity(crate::file::open_file_budget(1024))
             .time_to_idle(Duration::from_secs(600))
             .build()
     })
@@ -46,6 +47,24 @@ fn opened() -> &'static Cache<PathBuf, Arc<Opened>> {
 #[cfg(test)]
 pub(super) fn forget_opened() {
     opened().invalidate_all();
+}
+
+/// Open `path`; if the process has no file handles left, let go of every
+/// opened input not in use right now and try once more.
+pub(super) fn open_input_retrying(path: &std::path::Path) -> Result<Dataset> {
+    match super::open_input(path) {
+        Err(e) if e.is_out_of_files() => {
+            tracing::warn!(
+                "out of file handles opening {}; closing cached inputs",
+                path.display()
+            );
+            let cache = opened();
+            cache.invalidate_all();
+            cache.run_pending_tasks();
+            super::open_input(path)
+        }
+        other => other,
+    }
 }
 
 /// Input files on disk, checked against the size and mtime recorded when
@@ -81,7 +100,7 @@ impl Inputs for FileInputs {
                 input.path.display()
             )));
         }
-        let dataset = Arc::new(super::open_input(&path)?);
+        let dataset = Arc::new(open_input_retrying(&path)?);
         cache.insert(
             path,
             Arc::new(Opened {
@@ -90,6 +109,10 @@ impl Inputs for FileInputs {
                 checked: Mutex::new(Instant::now()),
             }),
         );
+        // Evict now rather than in moka's next batch: a burst of requests
+        // for new files would otherwise keep far more open than allowed.
+        // Only after opening a file, which costs far more.
+        cache.run_pending_tasks();
         Ok(dataset)
     }
 }

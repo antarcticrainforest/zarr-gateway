@@ -2031,6 +2031,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tracing",
  "tracing-subscriber",
  "zarr-gateway-core",
  "zarr-gateway-formats",
@@ -2059,12 +2060,15 @@ dependencies = [
  "hdf5-metno",
  "hdf5-metno-sys",
  "indexmap",
+ "libc",
  "moka",
  "parking_lot",
  "parquet",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
+ "tracing",
  "zarr-gateway-core",
 ]
 

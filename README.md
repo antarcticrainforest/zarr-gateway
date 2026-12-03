@@ -42,7 +42,7 @@ Milestone 1: the data path, in **local mode** (one user, one directory).
 | netCDF3 | classic, 64-bit offset, CDF-5; record and fixed variables | raw byte ranges, split into chunks |
 | GRIB2 | product templates 4.0, 4.1, 4.8, 4.11; simple, complex, CCSDS, JPEG2000, PNG, run-length packing; bitmaps; regular lat/lon, regular and reduced Gaussian grids | decoded per message, with a decode cache |
 | kerchunk references | JSON (versions 0 and 1, templates, inline data) and Parquet directories; codecs zlib, LZ4, zstd, shuffle, and GRIB2 messages (`grib`, `gribscan.rawgrib`); local files only | chunks passed through or transcoded, GRIB decoded; see [kerchunk references](#kerchunk-references) |
-| Aggregates | many netCDF3/netCDF4/HDF5 files joined along time (or another dimension), variables in separate files merged; strict checks with every problem reported per file; see [Aggregates](#aggregates) | chunks passed through where they line up with a file's, assembled from decoded pieces elsewhere |
+| Aggregates | many netCDF3/netCDF4/HDF5 files joined along time (or another dimension), variables in separate files merged; strict checks with problems reported per file; see [Aggregates](#aggregates) | chunks passed through where they line up with a file's, assembled from decoded pieces elsewhere |
 | Zarr v2 output | `.zmetadata`, `.zgroup`, `.zattrs`, `.zarray`, chunk keys | for both client profiles |
 
 Not yet: hardened multi-user mode (permission route, mTLS), GRIB files and
@@ -198,10 +198,19 @@ are all public need no token (`/a/-/...`).
   steps are consecutive, dimensions, types, fill values and attributes
   that change the meaning of values (`units`, `scale_factor`, ...) match,
   and coordinates without time are identical (values compared up to
-  1 MiB). Times in different units are converted, with their bounds.
-  If anything does not fit, the status is `failed` with every problem and
-  its file; there is no outer join. Global and other variable attributes
-  that differ are dropped and listed in `warnings`.
+  1 MiB). The time bounds (`time_bnds`) belong to the time axis: they
+  are taken from every file that has them, one value per step, and copies
+  must agree. Times in different units are converted, with their bounds.
+  If anything does not fit, the status is `failed` with the problems and
+  their files: overlaps once per pair of files, at most 1,000 problems
+  (`more_errors` counts the rest); there is no outer join. Global and
+  other variable attributes that differ are dropped and listed in
+  `warnings`.
+- **Builds** read one file at a time and close it before the next, so
+  joining thousands of files needs neither many open files nor much
+  memory (600 daily files: half a second, 35 MB). At start the gateway
+  raises its open-file limit to the hard limit (`ulimit -Hn`, at most
+  65,536); caches of open files keep to an eighth of it each.
 - **Stored** as `{dir}/{id}.json`: the files with their size and mtime and
   the merged metadata, no byte ranges, so it grows with the number of
   files (about 200 bytes each), not with the number of chunks. A file

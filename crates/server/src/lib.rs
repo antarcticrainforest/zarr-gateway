@@ -1097,9 +1097,17 @@ struct AggregateStatus {
     /// When ready: attributes dropped because files differ, and the like.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
-    /// When failed: why the files cannot be joined, every problem with its file.
+    /// When failed: why the files cannot be joined, each problem with its
+    /// file (the first 1000).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     errors: Vec<FileProblem>,
+    /// Problems found beyond those in `errors`.
+    #[serde(skip_serializing_if = "is_zero")]
+    more_errors: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl AggregateStatus {
@@ -1115,6 +1123,7 @@ impl AggregateStatus {
             variables: None,
             warnings: Vec::new(),
             errors: Vec::new(),
+            more_errors: 0,
         };
         match status {
             Status::Building { read, total } => {
@@ -1125,7 +1134,9 @@ impl AggregateStatus {
             Status::Failed { problems, total } => {
                 s.status = "failed".into();
                 s.files = *total;
+                s.more_errors = problems.more;
                 s.errors = problems
+                    .list
                     .iter()
                     .map(|p| FileProblem {
                         file: p.file.as_ref().map(|f| f.display().to_string()),
@@ -1150,12 +1161,15 @@ impl AggregateStatus {
 /// A refusal: status, message and the files it concerns.
 type Rejection = (StatusCode, String, Vec<FileProblem>);
 
-fn reject((status, message, errors): Rejection) -> Response {
-    (
-        status,
-        axum::Json(json!({"error": message, "errors": errors})),
-    )
-        .into_response()
+fn reject((status, message, mut errors): Rejection) -> Response {
+    let most = zarr_gateway_formats::aggregate::MAX_PROBLEMS;
+    let more = errors.len().saturating_sub(most);
+    errors.truncate(most);
+    let mut body = json!({"error": message, "errors": errors});
+    if more > 0 {
+        body["more_errors"] = json!(more);
+    }
+    (status, axum::Json(body)).into_response()
 }
 
 impl AppState {

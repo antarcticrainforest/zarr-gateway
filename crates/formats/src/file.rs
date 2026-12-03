@@ -7,6 +7,32 @@ use std::sync::Arc;
 
 use zarr_gateway_core::{Error, Result};
 
+/// The most files this process may have open (the soft `RLIMIT_NOFILE`),
+/// read once. Caches that keep files open size themselves from it.
+pub fn open_file_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit only writes into the struct we pass.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+            limit.rlim_cur
+        } else {
+            1024
+        }
+    })
+}
+
+/// How many entries a cache of open files may keep: an eighth of the
+/// limit, as an HDF5 file takes two handles (ours and the library's) and
+/// two such caches, the server's sockets and files being opened must fit
+/// next to each other.
+pub fn open_file_budget(most: u64) -> u64 {
+    (open_file_limit() / 8).clamp(16, most)
+}
+
 /// An open source file. Reads use `pread`, so one handle can serve many
 /// concurrent chunk requests without locking.
 #[derive(Debug)]

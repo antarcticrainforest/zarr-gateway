@@ -85,3 +85,51 @@ max_expiry = 30
 # Give either `key_file` or `key`, not both:
 key_file = "/etc/zarr-gateway/link.key"
 # key = "${ZG_LINK_KEY}"            # e.g. from the same EnvironmentFile
+
+[encoding]
+# How chunks are encoded when they cannot be handed out as stored. Browsers
+# (gridlook, zarr.js) always get little-endian zlib; these settings are for
+# python clients (xarray, zarr-python).
+#
+# Compressor for chunks the gateway re-encodes: "lz4" (fast), "zstd"
+# (smaller) or "zlib" (readable by every Zarr library).
+python = "lz4"
+
+# Uncompressed data (netCDF3, contiguous netCDF4): "compress" it with the
+# compressor above, or "pass-through" as stored, which saves the gateway's
+# CPU but sends more bytes.
+python_raw = "compress"
+
+# Data already compressed with zlib or shuffle: "pass-through" as stored,
+# or "reencode" with the compressor above.
+python_native = "pass-through"
+
+[aggregates]
+# Many files joined into one store: POST /api/aggregates, then
+# /a/{token}/{profile}/{id}.zarr (see the README). Setting `dir` turns this
+# on; without it the API answers 501.
+#
+# Where joined stores are kept, one small JSON document each (about 200
+# bytes per input file): paths, sizes and mtimes of the files and the merged
+# metadata. Created (mode 0700) if missing; the service user must be able to
+# write here. Keep it outside `dirs`, on storage that survives a restart.
+dir = "/var/lib/zarr-gateway/aggregates"
+
+# Days an aggregate may go unused before it is deleted (checked every hour).
+# Serving it counts as use, and a signed link keeps it until the link
+# expires. 0 keeps them for good. A deleted one is rebuilt when asked for
+# again, under the same id.
+keep_unused = 30
+
+# Most files one request may join, after expanding patterns.
+max_files = 10000
+
+# Aggregates built at the same time; further requests wait in line. A build
+# reads file headers one after another, so this caps the load on the file
+# system.
+builds = 10
+
+# Open files are not set here: a build keeps one file open, and at start the
+# gateway raises its limit to the hard limit (`ulimit -Hn`, at most 65536),
+# keeping an eighth of it for each cache of open files. Raise the hard limit
+# if it is low (systemd: LimitNOFILE=65536 in the unit).

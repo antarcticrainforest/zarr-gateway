@@ -113,6 +113,31 @@ enum Command {
     },
 }
 
+/// Allow as many open files as the system lets this process have (the hard
+/// limit, at most 65536), as many servers do: a soft limit of 1024 is common
+/// and too low for joining many files. Before anything opens a file, so
+/// the caches size themselves from the raised limit.
+fn raise_open_file_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit and setrlimit only read and write the struct passed.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return;
+        }
+        let wanted = limit.rlim_max.min(65_536);
+        if limit.rlim_cur < wanted {
+            let before = limit.rlim_cur;
+            limit.rlim_cur = wanted;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 {
+                tracing::info!("open files: up to {wanted} (was {before})");
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -121,6 +146,7 @@ fn main() -> ExitCode {
         )
         .with_writer(std::io::stderr)
         .init();
+    raise_open_file_limit();
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Serve {

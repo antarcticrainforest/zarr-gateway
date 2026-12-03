@@ -360,7 +360,8 @@ function commonDir(paths) {
 }
 
 // Every problem the gateway reported, one row each.
-function showProblems(title, errors) {
+/// `more`: problems the gateway found but left out of `errors`.
+function showProblems(title, errors, more = 0) {
   const files = errors.map((e) => e.file).filter(Boolean);
   const dir = commonDir([...files, ...items]);
   const short = (text) => (dir ? text.split(dir).join("") : text);
@@ -377,8 +378,20 @@ function showProblems(title, errors) {
       return row;
     }),
   );
+  $("problems-more").hidden = !more;
+  $("problems-more").textContent = more
+    ? `And ${plural(more, "more problem")} the gateway did not list. Fixing the ones above often fixes them too.`
+    : "";
   $("problems").hidden = false;
   status("");
+}
+
+/// "3 of 2016 files cannot be joined along time", counting the files named.
+function failedTitle(errors, more, total, concat) {
+  const named = new Set(errors.map((e) => e.file).filter(Boolean)).size;
+  if (!named) return `${plural(total, "file")} cannot be joined along ${concat}`;
+  const lead = more && named < total ? "At least " : "";
+  return `${lead}${named} of ${plural(total, "file")} cannot be joined along ${concat}`;
 }
 
 const REFUSED = {
@@ -403,7 +416,7 @@ async function join() {
     });
     if (!response.ok) {
       const body = await response.clone().json().catch(() => null);
-      if (body?.errors?.length) return showProblems(REFUSED[response.status] || body.error, body.errors);
+      if (body?.errors?.length) return showProblems(REFUSED[response.status] || body.error, body.errors, body.more_errors);
       if (response.status === 413) return status(`Too many files: ${body?.error ?? ""}`, true);
       if (response.status === 501) return status("This gateway does not join files: its config has no [aggregates] directory.", true);
       throw await failure(response, "Joining");
@@ -421,7 +434,7 @@ async function join() {
     $("progress").hidden = true;
     if (ticket !== current) return;
     if (state.status === "failed") {
-      return showProblems(`${plural(state.files, "file")} cannot be joined along ${concat}`, state.errors);
+      return showProblems(failedTitle(state.errors, state.more_errors, state.files, concat), state.errors, state.more_errors);
     }
     const store = await resolveJoined(state);
     if (ticket !== current) return;

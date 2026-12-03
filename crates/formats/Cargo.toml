@@ -14,12 +14,15 @@ grib.workspace = true
 hdf5.workspace = true
 hdf5-sys.workspace = true
 indexmap.workspace = true
+libc.workspace = true
+tracing.workspace = true
 moka.workspace = true
 parking_lot.workspace = true
 parquet.workspace = true
 base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

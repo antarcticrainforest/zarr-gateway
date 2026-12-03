@@ -82,7 +82,7 @@ class Gateway:
             return e.code, dict(e.headers), e.read()
 
 
-def _start(binary: Path, roots: list[Path], extra: list[str], env: dict | None = None):
+def _start(binary: Path, roots: list[Path], extra: list[str], env: dict | None = None, preexec_fn=None):
     if os.geteuid() == 0:
         pytest.exit("run the conformance suite as a normal user (the gateway refuses root)", 2)
     proc = subprocess.Popen(
@@ -91,6 +91,7 @@ def _start(binary: Path, roots: list[Path], extra: list[str], env: dict | None =
         stderr=subprocess.STDOUT,
         text=True,
         env=env,
+        preexec_fn=preexec_fn,
     )
     deadline = time.time() + 30
     base = None

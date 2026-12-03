@@ -5,6 +5,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import resource
 import shutil
 import subprocess
 import sys
@@ -140,6 +141,16 @@ def test_units_bounds_and_compressed_chunks(site):
     assert ds.time.encoding["units"] == "days since 2023-01-01"
 
 
+def test_bounds_in_every_directory(site):
+    # CMOR layout: each variable's files carry the same time bounds.
+    url, data, _ = site
+    ready = join(url, patterns=[f"{data}/cmor/*/*.nc"])
+    assert ready["status"] == "ready", ready
+    assert set(ready["variables"]) == {"pr", "tas", "time_bnds"} and ready["dims"]["time"] == 35
+    ds = xr.open_zarr(f"{url}/a/{TOKEN}/python/{ready['store']}", consolidated=True)
+    assert same(ds, reference(data / "cmor/pr", data / "cmor/tas"))
+
+
 def test_every_problem_is_listed(site):
     url, data, _ = site
     failed = join(url, patterns=[f"{data}/gap/*/*.nc"])
@@ -221,3 +232,40 @@ def test_changed_files_are_noticed(site):
 def test_aggregates_off(gateway):
     status, _, answer = call(f"{gateway.base}/api/aggregates", {"files": ["/x.nc"]})
     assert status == 501, answer
+
+
+def test_more_files_than_may_be_open(tmp_path):
+    """150 netCDF4 files joined and read by a gateway allowed 128 open files."""
+    import numpy as np
+    import pandas as pd
+
+    data = tmp_path / "data" / "lots"
+    data.mkdir(parents=True)
+    t = pd.date_range("2000-01-01", periods=150, freq="MS")
+    rng = np.random.default_rng(3)
+    for i, when in enumerate(t):
+        xr.Dataset(
+            {"tas": (("time", "lat", "lon"), rng.random((1, 4, 8)).astype("f4"))},
+            coords={"time": [when], "lat": np.arange(4.0), "lon": np.arange(8.0)},
+        ).to_netcdf(data / f"tas_{i:03d}.nc", engine="netcdf4",
+                    encoding={"time": {"units": "days since 2000-01-01"}})
+    config = write_config(tmp_path / "gateway.toml", f"""
+token = "{TOKEN}"
+dirs = ["data"]
+
+[aggregates]
+dir = "joined"
+""")
+    limit = lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128))
+    proc, url = _start(gateway_binary(), [], ["--config", str(config)], preexec_fn=limit)
+    try:
+        ready = join(url, timeout=120, patterns=[f"{data}/*.nc"])
+        assert ready["status"] == "ready", ready
+        assert ready["files"] == 150 and ready["dims"]["time"] == 150
+        ds = xr.open_zarr(f"{url}/a/{TOKEN}/python/{ready['store']}", consolidated=True)
+        assert same(ds, reference(data))
+        # Twice: the second read reopens files the first one let go.
+        assert same(xr.open_zarr(f"{url}/a/{TOKEN}/browser/{ready['store']}", consolidated=True), reference(data))
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)

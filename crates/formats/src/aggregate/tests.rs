@@ -187,7 +187,7 @@ fn values(ds: &Dataset, name: &str) -> Vec<f64> {
 fn problems(make: &dyn Fn() -> Vec<Input>) -> Vec<Problem> {
     match build_from(make(), &Options::default()) {
         Ok(_) => panic!("expected problems"),
-        Err(p) => p.0,
+        Err(p) => p.list,
     }
 }
 
@@ -494,6 +494,170 @@ fn keeps_what_files_agree_on() {
     );
 }
 
+/// Bounds `[d, d + 1]` of `steps` days from day `start`.
+fn day_bounds(start: u64, steps: u64) -> Vec<f64> {
+    (start..start + steps)
+        .flat_map(|d| [d as f64, d as f64 + 1.0])
+        .collect()
+}
+
+/// `time` with `time_bnds`, as CMOR writes them, and `name(time, x)`.
+fn cmor(name: &str, start: u64, steps: u64, bounds: Option<Vec<f64>>) -> Vec<Array> {
+    let mut t = time(&days(start, steps), DAYS);
+    let mut arrays = vec![field(name, steps, 1, start as f64 * 2.0)];
+    if let Some(b) = bounds {
+        t.attrs.insert("bounds".into(), json!("time_bnds"));
+        arrays.push(array(
+            "time_bnds",
+            &["time", "bnds"],
+            &[steps, 2],
+            &[1, 2],
+            DType::new(Kind::Float, 8, ByteOrder::Little),
+            &b,
+            Encoding::raw(),
+            json!({}),
+        ));
+    }
+    arrays.push(t);
+    arrays
+}
+
+#[test]
+fn joins_bounds_from_every_file() {
+    // One directory per variable, the bounds in every file.
+    let make = || {
+        let mut files = Vec::new();
+        for name in ["pr", "tas"] {
+            for (year, start) in [(2020, 0), (2021, 3)] {
+                files.push(input(
+                    &format!("/d/{name}/{name}_{year}.nc"),
+                    cmor(name, start, 3, Some(day_bounds(start, 3))),
+                    json!({}),
+                ));
+            }
+        }
+        files
+    };
+    let (agg, ds) = join(&make);
+    assert_eq!(values(&ds, "time_bnds"), day_bounds(0, 6));
+    assert_eq!(ds.arrays["time_bnds"].shape, vec![6, 2]);
+    assert_eq!(values(&ds, "pr").len(), 12);
+    assert_eq!(
+        values(&ds, "tas"),
+        (0..12).map(|v| v as f64).collect::<Vec<_>>()
+    );
+    assert!(agg.warnings.is_empty(), "{:?}", agg.warnings);
+
+    // Bounds in only some files are enough while every step has them.
+    let make = || {
+        vec![
+            input("/d/pr/pr_2020.nc", cmor("pr", 0, 3, None), json!({})),
+            input(
+                "/d/pr/pr_2021.nc",
+                cmor("pr", 3, 3, Some(day_bounds(3, 3))),
+                json!({}),
+            ),
+            input(
+                "/d/tas/tas_2020.nc",
+                cmor("tas", 0, 3, Some(day_bounds(0, 3))),
+                json!({}),
+            ),
+            input("/d/tas/tas_2021.nc", cmor("tas", 3, 3, None), json!({})),
+        ]
+    };
+    let (_, ds) = join(&make);
+    assert_eq!(values(&ds, "time_bnds"), day_bounds(0, 6));
+}
+
+#[test]
+fn reports_bounds_that_do_not_fit() {
+    // Copies that disagree: one problem for the pair of files.
+    let p = problems(&|| {
+        let shifted: Vec<f64> = day_bounds(0, 3).iter().map(|v| v + 0.5).collect();
+        vec![
+            input(
+                "/d/pr/pr_2020.nc",
+                cmor("pr", 0, 3, Some(day_bounds(0, 3))),
+                json!({}),
+            ),
+            input(
+                "/d/tas/tas_2020.nc",
+                cmor("tas", 0, 3, Some(shifted)),
+                json!({}),
+            ),
+        ]
+    });
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(
+        has(
+            &p,
+            Some("/d/tas/tas_2020.nc"),
+            "time_bnds for 3 steps (2020-01-01 to 2020-01-03) differs from /d/pr/pr_2020.nc"
+        ),
+        "{p:?}"
+    );
+
+    // Steps no file has bounds for.
+    let p = problems(&|| {
+        vec![
+            input(
+                "/d/tas_2020.nc",
+                cmor("tas", 0, 3, Some(day_bounds(0, 3))),
+                json!({}),
+            ),
+            input("/d/tas_2021.nc", cmor("tas", 3, 2, None), json!({})),
+        ]
+    });
+    assert!(
+        has(&p, None, "no file has time_bnds for 2020-01-04, 2020-01-05"),
+        "{p:?}"
+    );
+}
+
+#[test]
+fn reports_overlaps_once_per_pair_of_files() {
+    let p = problems(&|| {
+        vec![
+            input(
+                "/d/a.nc",
+                vec![time(&days(0, 365), DAYS), field("tas", 365, 1, 0.0)],
+                json!({}),
+            ),
+            input(
+                "/d/b.nc",
+                vec![time(&days(0, 365), DAYS), field("tas", 365, 1, 0.0)],
+                json!({}),
+            ),
+        ]
+    });
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(
+        has(
+            &p,
+            Some("/d/b.nc"),
+            "all 365 steps of tas (2020-01-01 to 2020-12-30) are also in /d/a.nc"
+        ),
+        "{p:?}"
+    );
+
+    // However many files clash, the answer stays small.
+    let make = || {
+        (0..1200u64)
+            .flat_map(|i| {
+                ["a", "b"].map(|d| {
+                    input(
+                        &format!("/d/{d}/{i:04}.nc"),
+                        vec![time(&[i as f64], DAYS), field("tas", 1, 1, 0.0)],
+                        json!({}),
+                    )
+                })
+            })
+            .collect()
+    };
+    let err = build_from(make(), &Options::default()).unwrap_err();
+    assert_eq!((err.list.len(), err.more), (MAX_PROBLEMS, 200));
+}
+
 #[test]
 fn reports_what_does_not_fit() {
     // Two files of the same variable with the same step.
@@ -512,7 +676,11 @@ fn reports_what_does_not_fit() {
         ]
     });
     assert!(
-        has(&p, Some("/d/b.nc"), "tas at 2020-01-02 is also in /d/a.nc"),
+        has(
+            &p,
+            Some("/d/b.nc"),
+            "1 step of tas (2020-01-02) is also in /d/a.nc"
+        ),
         "{p:?}"
     );
 
@@ -932,11 +1100,11 @@ fn files_on_disk() {
     with_bad.push(paths[0].clone());
     let err = build(&with_bad, &Options::default(), &Allow::all(), &|_| {}).unwrap_err();
     assert!(
-        err.0.iter().any(|p| p.reason == "listed more than once"),
+        err.list.iter().any(|p| p.reason == "listed more than once"),
         "{err}"
     );
     assert!(
-        err.0
+        err.list
             .iter()
             .any(|p| p.file.as_deref() == Some(&*dir.path().join("missing.nc"))),
         "{err}"
@@ -945,15 +1113,16 @@ fn files_on_disk() {
 
 #[test]
 fn problems_read_well() {
-    let p = Problems(
-        (0..25)
-            .map(|i| Problem {
-                file: (i % 2 == 0).then(|| PathBuf::from(format!("/d/{i}.nc"))),
-                reason: "broken".into(),
-            })
-            .collect(),
-    );
+    let mut p = Problems::default();
+    for i in 0..1025 {
+        if i % 2 == 0 {
+            p.file(Path::new(&format!("/d/{i}.nc")), "broken");
+        } else {
+            p.general("broken");
+        }
+    }
     let text = p.to_string();
     assert!(text.starts_with("/d/0.nc: broken\nbroken\n"));
-    assert!(text.ends_with("and 5 more"));
+    assert!(text.ends_with("and 1005 more"), "{text}");
+    assert_eq!((p.list.len(), p.more, p.len()), (MAX_PROBLEMS, 25, 1025));
 }
