@@ -231,8 +231,13 @@ pub enum DataSpec {
     /// one list of runs per column, i.e. per element of the last dimension
     /// of a two-dimensional array.
     Values { columns: Vec<Vec<Run>> },
-    /// As it is in one input file.
-    File { file: usize },
+    /// As it is in one input file, where it is called `array` if that is
+    /// not its name here (a scalar coordinate copied per variable).
+    File {
+        file: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        array: Option<String>,
+    },
     /// Joined from these input files, at their places on the joined axis.
     Files { files: Vec<usize> },
 }
@@ -375,6 +380,9 @@ struct ArrayInfo {
     /// SHA-256 of the values (little-endian), for arrays without the joined
     /// dimension of at most `COMPARE_LIMIT` bytes.
     fingerprint: Option<[u8; 32]>,
+    /// The values with their units, for such arrays of at most 4 numbers:
+    /// "10 m".
+    shown: Option<String>,
 }
 
 /// The bounds of the joined coordinate in one file, as stored.
@@ -448,11 +456,15 @@ impl Summary {
         let mut infos = indexmap::IndexMap::new();
         for (name, a) in arrays {
             let small = a.dtype.size * a.shape.iter().product::<u64>() as usize <= COMPARE_LIMIT;
-            let fingerprint = if !a.dims.iter().any(|d| d == dim) && small {
+            let (fingerprint, shown) = if !a.dims.iter().any(|d| d == dim) && small {
                 let raw = read_array(a).map_err(|e| format!("cannot read {name}: {e}"))?;
-                Some(Sha256::digest(&raw).into())
+                let shown = (a.shape.iter().product::<u64>() <= 4)
+                    .then(|| to_f64s(&raw, &a.dtype).ok())
+                    .flatten()
+                    .map(|values| show_values(&values, attr_str(&a.attrs, "units")));
+                (Some(Sha256::digest(&raw).into()), shown)
             } else {
-                None
+                (None, None)
             };
             infos.insert(
                 name.clone(),
@@ -465,6 +477,7 @@ impl Summary {
                     attrs: a.attrs.clone(),
                     encoding: a.source.native_encoding(),
                     fingerprint,
+                    shown,
                 },
             );
         }
@@ -583,6 +596,186 @@ fn clash(
             first: p,
             last: p,
         });
+}
+
+/// "10 m", or "[1, 2] m": a few values with their units.
+fn show_values(values: &[f64], units: Option<&str>) -> String {
+    let shown = match values {
+        [v] => v.to_string(),
+        _ => format!(
+            "[{}]",
+            values
+                .iter()
+                .map(f64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    match units {
+        Some(u) if !u.is_empty() && u != "1" => format!("{shown} {u}"),
+        _ => shown,
+    }
+}
+
+/// Why `a` (called `label`) is not `b` of `other`, with values if few.
+fn differs(label: &str, name: &str, a: &ArrayInfo, b: &ArrayInfo, other: &Path) -> String {
+    match (&a.shown, &b.shown) {
+        (Some(x), Some(y)) if x != y => format!("{label} is {x}, but {y} in {}", other.display()),
+        _ => format!("{label} differs from {name} in {}", other.display()),
+    }
+}
+
+/// Whether two arrays without the joined dimension hold the same.
+fn same_static(a: &ArrayInfo, b: &ArrayInfo) -> bool {
+    a.dims == b.dims
+        && a.shape == b.shape
+        && (a.dtype.kind, a.dtype.size) == (b.dtype.kind, b.dtype.size)
+        && a.fill == b.fill
+        && STRICT_ATTRS
+            .iter()
+            .all(|k| a.attrs.get(*k) == b.attrs.get(*k))
+        && a.fingerprint == b.fingerprint
+}
+
+/// The names in a `coordinates` attribute.
+fn coordinates(attrs: &Map<String, Value>) -> std::str::SplitWhitespace<'_> {
+    attr_str(attrs, "coordinates")
+        .unwrap_or("")
+        .split_whitespace()
+}
+
+/// Scalar coordinates the variables disagree on, like CMOR's `height` (2 m
+/// for `tas`, 10 m for `sfcWind`) or `plev`: each variable using one gets a
+/// copy of its own, `height_tas`, `height_sfcWind`.
+#[derive(Default)]
+struct Split {
+    /// Per replaced coordinate: (copy, variable, file it is taken from).
+    copies: indexmap::IndexMap<String, Vec<(String, String, usize)>>,
+    /// Per variable: coordinate -> its copy.
+    renamed: HashMap<String, HashMap<String, String>>,
+    /// Coordinates the files of one variable disagree on, reported already.
+    reported: HashSet<String>,
+}
+
+impl Split {
+    /// Point the `coordinates` of array `name` at its copies, and drop
+    /// replaced coordinates it has no copy of.
+    fn rewrite(&self, name: &str, attrs: &mut Map<String, Value>) {
+        let Some(old) = attr_str(attrs, "coordinates") else {
+            return;
+        };
+        let renamed = self.renamed.get(name);
+        let new: Vec<&str> = old
+            .split_whitespace()
+            .filter_map(|c| match renamed.and_then(|r| r.get(c)) {
+                Some(copy) => Some(copy.as_str()),
+                None if self.copies.contains_key(c) => None,
+                None => Some(c),
+            })
+            .collect();
+        if new.is_empty() {
+            attrs.remove("coordinates");
+        } else {
+            attrs.insert("coordinates".into(), Value::String(new.join(" ")));
+        }
+    }
+}
+
+/// Find the scalar coordinates to copy per variable. The files of one
+/// variable must agree on them; where they don't, that is a problem.
+fn split_scalars(
+    summaries: &[Summary],
+    names: &[String],
+    holders: &HashMap<String, Vec<usize>>,
+    skip: &[&str],
+    problems: &mut Problems,
+) -> Split {
+    // Which variables use which scalar coordinates, in the order of `names`.
+    let mut users: indexmap::IndexMap<String, Vec<&String>> = indexmap::IndexMap::new();
+    for v in names {
+        if skip.contains(&v.as_str()) {
+            continue;
+        }
+        let mut used: Vec<&str> = Vec::new();
+        for &i in &holders[v] {
+            let arrays = &summaries[i].arrays;
+            for c in coordinates(&arrays[v].attrs) {
+                if c != v && arrays.get(c).is_some_and(|a| a.shape.is_empty()) && !used.contains(&c)
+                {
+                    used.push(c);
+                }
+            }
+        }
+        for c in used {
+            users.entry(c.to_string()).or_default().push(v);
+        }
+    }
+    let mut split = Split::default();
+    let mut taken: HashSet<String> = names.iter().cloned().collect();
+    for (c, vars) in &users {
+        // Per variable: the file its copy would come from.
+        let mut sources: Vec<(&String, usize)> = Vec::new();
+        for &v in vars {
+            let mut source: Option<usize> = None;
+            for &i in &holders[v] {
+                let s = &summaries[i];
+                let Some(a) = s.arrays.get(c.as_str()) else {
+                    continue;
+                };
+                if !coordinates(&s.arrays[v].attrs).any(|x| x == c) {
+                    continue;
+                }
+                match source {
+                    None => source = Some(i),
+                    Some(r) if !same_static(a, &summaries[r].arrays[c.as_str()]) => {
+                        let b = &summaries[r].arrays[c.as_str()];
+                        split.reported.insert(c.clone());
+                        problems.file(
+                            &s.path,
+                            differs(&format!("{c} of {v}"), c, a, b, &summaries[r].path),
+                        );
+                    }
+                    Some(_) => {}
+                }
+            }
+            if let Some(r) = source {
+                sources.push((v, r));
+            }
+        }
+        let Some(&(_, first)) = sources.first() else {
+            continue;
+        };
+        if split.reported.contains(c) {
+            continue;
+        }
+        let a0 = &summaries[first].arrays[c.as_str()];
+        if sources
+            .iter()
+            .all(|&(_, r)| same_static(&summaries[r].arrays[c.as_str()], a0))
+        {
+            continue;
+        }
+        for (v, r) in sources {
+            let mut copy = format!("{c}_{v}");
+            let mut n = 2;
+            while taken.contains(&copy) {
+                copy = format!("{c}_{v}_{n}");
+                n += 1;
+            }
+            taken.insert(copy.clone());
+            split
+                .copies
+                .entry(c.clone())
+                .or_default()
+                .push((copy.clone(), v.clone(), r));
+            split
+                .renamed
+                .entry(v.clone())
+                .or_default()
+                .insert(c.clone(), copy);
+        }
+    }
+    split
 }
 
 /// Join file summaries (sorted by path).
@@ -837,12 +1030,39 @@ fn join(summaries: Vec<Summary>, options: &Options) -> std::result::Result<Aggre
         }
     }
 
+    let skip: Vec<&str> = std::iter::once(dim).chain(bounds_name.as_deref()).collect();
+    let split = split_scalars(&summaries, &names, &holders, &skip, &mut problems);
+
     let mut arrays: Vec<ArraySpec> = Vec::new();
     for name in &names {
         let hs = &holders[name];
         let h0 = hs[0];
         let a0 = &summaries[h0].arrays[name];
         let path0 = &summaries[h0].path;
+
+        if let Some(copies) = split.copies.get(name) {
+            for (copy, _, r) in copies {
+                let a = &summaries[*r].arrays[name];
+                arrays.push(ArraySpec {
+                    name: copy.clone(),
+                    dims: a.dims.clone(),
+                    shape: a.shape.clone(),
+                    chunks: a.chunks.clone(),
+                    dtype: a.dtype.zarr_v2(),
+                    fill_value: a.fill.clone(),
+                    attrs: a.attrs.clone(),
+                    encoding: a.encoding.as_ref().map(EncodingSpec::from),
+                    data: DataSpec::File {
+                        file: *r,
+                        array: Some(name.clone()),
+                    },
+                });
+            }
+            continue;
+        }
+        if split.reported.contains(name) {
+            continue;
+        }
 
         if name == dim {
             arrays.push(values_spec(
@@ -1000,10 +1220,7 @@ fn join(summaries: Vec<Summary>, options: &Options) -> std::result::Result<Aggre
                 && let (Some(x), Some(y)) = (a.fingerprint, a0.fingerprint)
                 && x != y
             {
-                problems.file(
-                    path,
-                    format!("{name} differs from {name} in {}", path0.display()),
-                );
+                problems.file(path, differs(name, name, a, a0, path0));
             }
         }
         if !dropped.is_empty() {
@@ -1021,7 +1238,10 @@ fn join(summaries: Vec<Summary>, options: &Options) -> std::result::Result<Aggre
             fill_value: a0.fill.clone(),
             attrs,
             encoding: encoding.as_ref().map(EncodingSpec::from),
-            data: DataSpec::File { file: h0 },
+            data: DataSpec::File {
+                file: h0,
+                array: None,
+            },
         };
         if let Some(k) = axis_index {
             for &i in hs {
@@ -1058,6 +1278,18 @@ fn join(summaries: Vec<Summary>, options: &Options) -> std::result::Result<Aggre
         arrays.push(spec);
     }
     problems.check()?;
+    if !split.copies.is_empty() {
+        for spec in &mut arrays {
+            split.rewrite(&spec.name.clone(), &mut spec.attrs);
+        }
+        for (c, copies) in &split.copies {
+            let named: Vec<&str> = copies.iter().map(|(copy, _, _)| copy.as_str()).collect();
+            warnings.push(format!(
+                "{c} differs between variables, so each has its own: {}",
+                some_of(&named.iter().map(|n| n.to_string()).collect::<Vec<_>>())
+            ));
+        }
+    }
 
     // Global attributes: those all files agree on.
     let mut attrs = first.attrs.clone();
@@ -1236,7 +1468,7 @@ impl Aggregate {
                         return bad(format!("{}: values do not match the shape", spec.name));
                     }
                 }
-                DataSpec::File { file } if *file >= self.files.len() => {
+                DataSpec::File { file, .. } if *file >= self.files.len() => {
                     return bad(format!("{}: no input file {file}", spec.name));
                 }
                 DataSpec::File { .. } => {}
@@ -1296,10 +1528,10 @@ impl Aggregate {
                         label: format!("worked out while joining {} files", self.files.len()),
                     })
                 }
-                DataSpec::File { file } => Arc::new(FileArraySource {
+                DataSpec::File { file, array } => Arc::new(FileArraySource {
                     inputs: inputs.clone(),
                     file: *file,
-                    name: spec.name.clone(),
+                    name: array.clone().unwrap_or_else(|| spec.name.clone()),
                     dtype,
                     encoding,
                     label: format!("as in {}", self.files[*file].path.display()),

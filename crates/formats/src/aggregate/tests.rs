@@ -658,6 +658,84 @@ fn reports_overlaps_once_per_pair_of_files() {
     assert_eq!((err.list.len(), err.more), (MAX_PROBLEMS, 200));
 }
 
+/// `name(time, x)` for two days from `start`, using the scalar coordinate
+/// `height = h` (as CMOR writes `tas` at 2 m and `sfcWind` at 10 m).
+fn at_height(name: &str, start: u64, h: f64) -> Vec<Array> {
+    let mut f = field(name, 2, 1, start as f64);
+    f.attrs.insert("coordinates".into(), json!("height"));
+    let height = array(
+        "height",
+        &[],
+        &[],
+        &[],
+        DType::new(Kind::Float, 8, ByteOrder::Little),
+        &[h],
+        Encoding::raw(),
+        json!({"units": "m", "standard_name": "height"}),
+    );
+    vec![time(&days(start, 2), DAYS), f, height]
+}
+
+#[test]
+fn copies_scalar_coordinates_variables_disagree_on() {
+    let files = |vars: &'static [(&'static str, f64)]| {
+        move || {
+            vars.iter()
+                .flat_map(|&(v, h)| {
+                    [0, 2].map(|start| {
+                        input(
+                            &format!("/d/{v}/{v}_{start}.nc"),
+                            at_height(v, start, h),
+                            json!({}),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    let (agg, ds) = join(&files(&[("hurs", 2.0), ("sfcWind", 10.0), ("tas", 2.0)]));
+    assert!(!ds.arrays.contains_key("height"));
+    assert_eq!(values(&ds, "height_hurs"), vec![2.0]);
+    assert_eq!(values(&ds, "height_sfcWind"), vec![10.0]);
+    assert_eq!(values(&ds, "height_tas"), vec![2.0]);
+    assert_eq!(
+        ds.arrays["sfcWind"].attrs["coordinates"],
+        json!("height_sfcWind")
+    );
+    assert_eq!(ds.arrays["height_sfcWind"].attrs["units"], json!("m"));
+    assert_eq!(values(&ds, "sfcWind").len(), 8);
+    assert!(
+        agg.warnings.iter().any(|w| w
+            == "height differs between variables, so each has its own: height_hurs, height_sfcWind, height_tas"),
+        "{:?}",
+        agg.warnings
+    );
+    assert_eq!(Aggregate::from_json(&agg.to_json()).unwrap(), agg);
+
+    // Variables that agree keep the one coordinate.
+    let (agg, ds) = join(&files(&[("hurs", 2.0), ("tas", 2.0)]));
+    assert_eq!(values(&ds, "height"), vec![2.0]);
+    assert_eq!(ds.arrays["tas"].attrs["coordinates"], json!("height"));
+    assert!(agg.warnings.is_empty(), "{:?}", agg.warnings);
+
+    // The files of one variable must agree, and the problem says how not.
+    let p = problems(&|| {
+        vec![
+            input("/d/hurs/hurs_0.nc", at_height("hurs", 0, 2.0), json!({})),
+            input("/d/hurs/hurs_2.nc", at_height("hurs", 2, 3.0), json!({})),
+        ]
+    });
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(
+        has(
+            &p,
+            Some("/d/hurs/hurs_2.nc"),
+            "height of hurs is 3 m, but 2 m in /d/hurs/hurs_0.nc"
+        ),
+        "{p:?}"
+    );
+}
+
 #[test]
 fn reports_what_does_not_fit() {
     // Two files of the same variable with the same step.
@@ -825,7 +903,11 @@ fn reports_what_does_not_fit() {
         "{p:?}"
     );
     assert!(
-        has(&p, Some("/d/c.nc"), "x differs from x in /d/a.nc"),
+        has(
+            &p,
+            Some("/d/c.nc"),
+            "x is [10, 21], but [10, 20] in /d/a.nc"
+        ),
         "{p:?}"
     );
     assert!(

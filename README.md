@@ -200,7 +200,11 @@ are all public need no token (`/a/-/...`).
   and coordinates without time are identical (values compared up to
   1 MiB). The time bounds (`time_bnds`) belong to the time axis: they
   are taken from every file that has them, one value per step, and copies
-  must agree. Times in different units are converted, with their bounds.
+  must agree. Scalar coordinates that variables disagree on, like CMOR's
+  `height` (2 m for `tas`, 10 m for `sfcWind`) or `plev`, are copied per
+  variable (`height_tas`, `height_sfcWind`) and each variable's
+  `coordinates` attribute names its copy; the files of one variable must
+  still agree. Times in different units are converted, with their bounds.
   If anything does not fit, the status is `failed` with the problems and
   their files: overlaps once per pair of files, at most 1,000 problems
   (`more_errors` counts the rest); there is no outer join. Global and

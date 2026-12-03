@@ -7,6 +7,7 @@ zlib/   compressed, 12 months per chunk (11 in 2025), each year in its own
 gap/    zmla misses June 2024, which tas has
 cmor/   one directory per variable, time bounds in every file, as CMOR
         writes them (the same bounds in both directories)
+levels/ the scalar coordinate height: 2 m for hurs and tas, 10 m for sfcWind
 public/ two years under the public prefix
 """
 
@@ -22,7 +23,7 @@ rng = np.random.default_rng(7)
 GRID = {"plev": 3, "lat": 16, "lon": 32}
 
 
-def write(path, var, dims, year, months, encoding=None, units=None, bounds=False):
+def write(path, var, dims, year, months, encoding=None, units=None, bounds=False, height=None):
     t = pd.DatetimeIndex([f"{year}-{m:02d}-01" for m in months])
     shape = [len(t) if d == "time" else GRID[d] for d in dims]
     coords = {"time": t, "lat": np.linspace(-80, 80, GRID["lat"]), "lon": np.linspace(0, 350, GRID["lon"])}
@@ -30,6 +31,8 @@ def write(path, var, dims, year, months, encoding=None, units=None, bounds=False
         coords["plev"] = [100000.0, 50000.0, 25000.0]
     ds = xr.Dataset({var: (dims, rng.random(shape).astype("f4"), {"units": "K", "comment": f"from {year}"})},
                     coords=coords, attrs={"history": f"made {year}", "source": "test"})
+    if height is not None:
+        ds = ds.assign_coords(height=xr.DataArray(height, attrs={"units": "m", "standard_name": "height"}))
     enc = {"time": {"units": units or "hours since 1900-01-01", "dtype": "f8"}}
     if bounds:
         ds["time"].attrs["bounds"] = "time_bnds"
@@ -60,5 +63,8 @@ for year in (2023, 2024, 2025):
     for var in ("pr", "tas"):
         write(f"{out}/cmor/{var}/{var}_{year}.nc", var, ("time", "lat", "lon"), year, months,
               units="days since 1949-12-01", bounds=True)
+    for var, height in (("hurs", 2.0), ("sfcWind", 10.0), ("tas", 2.0)):
+        write(f"{out}/levels/{var}/{var}_{year}.nc", var, ("time", "lat", "lon"), year, months,
+              units="days since 1949-12-01", bounds=True, height=height)
 for year in (2023, 2024):
     write(f"{out}/public/tas_{year}.nc", "tas", ("time", "lat", "lon"), year, full, chunked(1))

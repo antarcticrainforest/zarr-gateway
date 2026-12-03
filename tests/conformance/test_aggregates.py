@@ -151,6 +151,20 @@ def test_bounds_in_every_directory(site):
     assert same(ds, reference(data / "cmor/pr", data / "cmor/tas"))
 
 
+def test_scalar_coordinates_per_variable(site):
+    # height is 2 m for hurs and tas, 10 m for sfcWind: each gets its own.
+    url, data, _ = site
+    ready = join(url, patterns=[f"{data}/levels/*/*.nc"])
+    assert ready["status"] == "ready", ready
+    assert {"height_hurs", "height_sfcWind", "height_tas"} <= set(ready["variables"])
+    assert any(w.startswith("height differs between variables") for w in ready["warnings"])
+    ds = xr.open_zarr(f"{url}/a/{TOKEN}/python/{ready['store']}", consolidated=True)
+    parts = [reference(d).rename({"height": f"height_{d.name}"}) for d in sorted((data / "levels").iterdir())]
+    ref = xr.merge(parts, join="outer", combine_attrs="drop_conflicts")
+    assert same(ds, ref)
+    assert float(ds.sfcWind.height_sfcWind) == 10.0 and float(ds.tas.height_tas) == 2.0
+
+
 def test_every_problem_is_listed(site):
     url, data, _ = site
     failed = join(url, patterns=[f"{data}/gap/*/*.nc"])
