@@ -136,6 +136,16 @@ http {
             proxy_pass http://zarr_gateway;
         }
 
+        # The gateway's API description: the page and the document it
+        # renders (the viewer itself comes from jsDelivr).
+        location = /docs {
+            proxy_pass http://zarr_gateway;
+        }
+
+        location = /openapi.json {
+            proxy_pass http://zarr_gateway;
+        }
+
         location = /healthz {
             proxy_pass http://zarr_gateway;
         }
