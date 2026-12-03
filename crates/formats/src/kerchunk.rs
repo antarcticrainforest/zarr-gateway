@@ -273,7 +273,7 @@ fn decode_for(zarray: &Map<String, Value>) -> std::result::Result<Decode, String
 // ---------------------------------------------------------------------------
 // Zarr metadata
 
-fn parse_dtype(text: &str) -> std::result::Result<DType, String> {
+pub(crate) fn parse_dtype(text: &str) -> std::result::Result<DType, String> {
     let unsupported = || format!("dtype {text} is not supported");
     let (order, rest) = match text.chars().next() {
         Some('<') => (ByteOrder::Little, &text[1..]),
@@ -298,7 +298,7 @@ fn parse_dtype(text: &str) -> std::result::Result<DType, String> {
     Ok(DType::new(kind, size, order))
 }
 
-fn parse_fill(value: Option<&Value>, dtype: &DType) -> FillValue {
+pub(crate) fn parse_fill(value: Option<&Value>, dtype: &DType) -> FillValue {
     match value {
         None | Some(Value::Null) => FillValue::Null,
         Some(Value::Bool(b)) => FillValue::Bool(*b),

@@ -1,6 +1,7 @@
 //! Format adapters: each turns a file into a [`Dataset`] whose arrays read
 //! their chunks straight from the original file.
 
+pub mod aggregate;
 pub mod contiguous;
 pub mod file;
 pub mod grib2;

@@ -15,6 +15,10 @@ pub enum Error {
     /// file outside the served directories.
     #[error("forbidden: {0}")]
     Forbidden(String),
+    /// A file changed since something derived from it was stored, e.g. an
+    /// input of an aggregate.
+    #[error("changed: {0}")]
+    Changed(String),
     /// Anything coming from a third-party library.
     #[error("{0}")]
     Other(String),
@@ -44,6 +48,7 @@ impl Error {
             Error::Unsupported(m) => Error::Unsupported(m.clone()),
             Error::Corrupt(m) => Error::Corrupt(m.clone()),
             Error::Forbidden(m) => Error::Forbidden(m.clone()),
+            Error::Changed(m) => Error::Changed(m.clone()),
             Error::Other(m) => Error::Other(m.clone()),
         }
     }
