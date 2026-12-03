@@ -12,6 +12,12 @@
 //! default_expiry = 7      # days; -1 = never
 //! max_expiry     = -1
 //! key_file       = "~/.config/zarr-gateway/link.key"   # or: key = "..."
+//!
+//! [aggregates]
+//! dir         = "/var/lib/zarr-gateway/aggregates"   # turns them on
+//! keep_unused = 30      # days until an unused one is deleted; 0 = keep
+//! max_files   = 10000   # per request
+//! builds      = 2       # built at the same time
 //! ```
 //!
 //! Relative paths are relative to the config file, `~/` is the home
@@ -32,8 +38,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Deserializer};
-use zarr_gateway_server::LinkSettings;
 use zarr_gateway_server::links::{Expiry, MIN_KEY_BYTES};
+use zarr_gateway_server::{AggregateSettings, LinkSettings};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +61,47 @@ pub struct Config {
     pub links: Links,
     #[serde(default)]
     pub encoding: EncodingSection,
+    #[serde(default)]
+    pub aggregates: AggregatesSection,
+}
+
+/// `[aggregates]`: joining many files into one store.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AggregatesSection {
+    /// Where built aggregates are stored; setting it turns aggregates on.
+    pub dir: Option<PathBuf>,
+    /// Days an aggregate may go unused before it is deleted; 0 keeps them.
+    pub keep_unused: Days,
+    /// Most files per request, after expanding patterns.
+    pub max_files: usize,
+    /// Aggregates built at the same time; more wait in line.
+    pub builds: usize,
+}
+
+impl Default for AggregatesSection {
+    fn default() -> Self {
+        let d = AggregateSettings::default();
+        Self {
+            dir: d.dir,
+            keep_unused: Days(d.keep_unused),
+            max_files: d.max_files,
+            builds: d.builds,
+        }
+    }
+}
+
+impl AggregatesSection {
+    pub fn settings(&self) -> anyhow::Result<AggregateSettings> {
+        let settings = AggregateSettings {
+            dir: self.dir.clone(),
+            keep_unused: self.keep_unused.0,
+            max_files: self.max_files,
+            builds: self.builds,
+        };
+        settings.validate()?;
+        Ok(settings)
+    }
 }
 
 /// `[encoding]`: how chunks are encoded when they cannot be passed through.
@@ -184,6 +231,7 @@ impl Config {
         config.dirs = expand_all(&config.dirs);
         config.public = expand_all(&config.public);
         config.links.key_file = config.links.key_file.as_deref().map(|p| expand(p, &base));
+        config.aggregates.dir = config.aggregates.dir.as_deref().map(|p| expand(p, &base));
         Ok(config)
     }
 }

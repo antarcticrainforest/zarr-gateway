@@ -28,6 +28,16 @@ pub struct Loaded {
 }
 
 impl Loaded {
+    /// A dataset with its Zarr views for both profiles.
+    pub fn new(identity: FileIdentity, dataset: Dataset, encoding: &EncodingOptions) -> Self {
+        Self {
+            identity,
+            python: ZarrView::build(&dataset, Profile::Python, encoding),
+            browser: ZarrView::build(&dataset, Profile::Browser, encoding),
+            dataset,
+        }
+    }
+
     pub fn view(&self, profile: Profile) -> &ZarrView {
         match profile {
             Profile::Python => &self.python,
@@ -95,12 +105,7 @@ impl DatasetCache {
         }
         // Not cached or changed: open it (outside the lock).
         let dataset = zarr_gateway_formats::open_with(path, &(self.allow_for)(path))?;
-        let loaded = Arc::new(Loaded {
-            identity,
-            python: ZarrView::build(&dataset, Profile::Python, &self.encoding),
-            browser: ZarrView::build(&dataset, Profile::Browser, &self.encoding),
-            dataset,
-        });
+        let loaded = Arc::new(Loaded::new(identity, dataset, &self.encoding));
         let mut entries = self.entries.lock();
         if entries.len() >= CAPACITY {
             // Drop the entry checked longest ago.

@@ -42,10 +42,11 @@ Milestone 1: the data path, in **local mode** (one user, one directory).
 | netCDF3 | classic, 64-bit offset, CDF-5; record and fixed variables | raw byte ranges, split into chunks |
 | GRIB2 | product templates 4.0, 4.1, 4.8, 4.11; simple, complex, CCSDS, JPEG2000, PNG, run-length packing; bitmaps; regular lat/lon, regular and reduced Gaussian grids | decoded per message, with a decode cache |
 | kerchunk references | JSON (versions 0 and 1, templates, inline data) and Parquet directories; codecs zlib, LZ4, zstd, shuffle, and GRIB2 messages (`grib`, `gribscan.rawgrib`); local files only | chunks passed through or transcoded, GRIB decoded; see [kerchunk references](#kerchunk-references) |
+| Aggregates | many netCDF3/netCDF4/HDF5 files joined along time (or another dimension), variables in separate files merged; strict checks with every problem reported per file; see [Aggregates](#aggregates) | chunks passed through where they line up with a file's, assembled from decoded pieces elsewhere |
 | Zarr v2 output | `.zmetadata`, `.zgroup`, `.zattrs`, `.zarray`, chunk keys | for both client profiles |
 
-Not yet: hardened multi-user mode (signed links, permission route, mTLS),
-aggregation of many files into one store, netCDF4 groups and string
+Not yet: hardened multi-user mode (permission route, mTLS), GRIB files and
+kerchunk references as inputs of aggregates, netCDF4 groups and string
 variables, GRIB1, Zarr v3 output.
 
 ## How it works
@@ -161,6 +162,52 @@ recognises them by content, so any name works.
   put a reference file into a served directory could read any file the
   gateway's account can, including its token and link key.
 
+## Aggregates
+
+Many files served as one store, e.g. the result of a search. Turned on by a
+directory for the built stores in the config:
+
+```toml
+[aggregates]
+dir         = "/var/lib/zarr-gateway/aggregates"
+keep_unused = 30      # days until an unused aggregate is deleted; 0 = keep
+max_files   = 10000   # per request, after expanding patterns
+builds      = 2       # built at the same time; more wait in line
+```
+
+```console
+$ curl -s -X POST "$GW/api/aggregates?token=$T" -H 'content-type: application/json' \
+    -d '{"patterns": ["/work/bb1234/era5/*/r1i1p1/*_202[0-4]*.nc"]}'
+{"id":"2cf2…","status":"building","store":"2cf2….zarr","status_url":"/api/aggregates/2cf2…","files":205,"files_read":0}
+$ curl -s "$GW/api/aggregates/2cf2…?token=$T"
+{"id":"2cf2…","status":"ready","store":"2cf2….zarr","files":205,"dims":{"lat":640,"lon":1280,"time":60},"variables":["clt","pr",…]}
+```
+
+The store is then `/a/{token}/{profile}/{store}`; `POST /api/links` with
+`{"aggregate": id}` makes a signed link to it, and aggregates whose files
+are all public need no token (`/a/-/...`).
+
+- **Requests** name `files`, `patterns` or both, and optionally
+  `concat_dim` (default `time`). Patterns work as in a shell, one directory
+  level per `*`, `?` or `[...]`; `**` is refused, and matching starts in a
+  served directory. The answer comes at once (`201`, `Location` is the
+  status URL); the files are read in the background. The same files always
+  give the same id: asking again returns the stored aggregate, or builds it
+  anew if a file changed.
+- **Checks**: every variable covers every step exactly once, each file's
+  steps are consecutive, dimensions, types, fill values and attributes
+  that change the meaning of values (`units`, `scale_factor`, ...) match,
+  and coordinates without time are identical (values compared up to
+  1 MiB). Times in different units are converted, with their bounds.
+  If anything does not fit, the status is `failed` with every problem and
+  its file; there is no outer join. Global and other variable attributes
+  that differ are dropped and listed in `warnings`.
+- **Stored** as `{dir}/{id}.json`: the files with their size and mtime and
+  the merged metadata, no byte ranges, so it grows with the number of
+  files (about 200 bytes each), not with the number of chunks. A file
+  changed since building gives `409`; serving refreshes the aggregate's
+  mtime once a day, and those unused for `keep_unused` days are deleted.
+
 ## Config file
 
 Everything can also come from a TOML file, `zarr-gateway serve --config
@@ -177,9 +224,10 @@ then the defaults:
 | python codec | `--python-codec` | `[encoding] python` (default `lz4`) |
 | uncompressed data, python | `--python-raw` | `[encoding] python_raw` (default `compress`) |
 | compressed data, python | `--python-native` | `[encoding] python_native` (default `pass-through`) |
+| aggregates | | `[aggregates]` (off unless `dir` is set) |
 
 `DIR` and `--public` replace the lists from the config rather than adding
-to them. Link settings come from the config only.
+to them. Link and aggregate settings come from the config only.
 
 ```toml
 bind  = "127.0.0.1:8321"
@@ -319,7 +367,8 @@ server time; `bench/make_bench_data.py` creates test files.
 2. Hardened mode: root on a node with the data, permission and link-signing
    route behind mTLS, signed descriptors, JWT for private links
 3. ~~kerchunk references, JSON and Parquet~~
-4. Aggregation: many files merged into one store, by time and by variable
+4. ~~Aggregation: many files merged into one store, by time and by variable~~
+   (next: GRIB and kerchunk inputs, a CLI)
 5. Access events for tiering systems; staging of offline files
 6. Zarr v3 output
 

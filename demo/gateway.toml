@@ -13,5 +13,10 @@ max_expiry = 7
 # file to invalidate every link handed out so far.
 key_file = "${ZG_DEMO_RUN:-run}/link.key"
 
+[aggregates]
+# Several files joined into one store, from the page's Add and Join files.
+# Built stores are kept here and deleted after 30 days without use.
+dir = "${ZG_DEMO_RUN:-run}/aggregates"
+
 [encoding]
 python = "lz4"

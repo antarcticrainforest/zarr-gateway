@@ -42,22 +42,59 @@
 <main>
   <section class="intro">
     <h1>Any file on disk, as a Zarr store</h1>
-    <p>Type the path of a netCDF, HDF5 or GRIB file. The gateway reads it where it
-      lies and serves it as Zarr on demand: nothing is converted, copied or
-      registered first.</p>
+    <p>Type the path of a netCDF, HDF5 or GRIB file and inspect it, or add
+      several files and join them into one store. The gateway reads them where
+      they lie and serves them as Zarr on demand: nothing is converted, copied
+      or registered first.</p>
   </section>
 
   <form id="open" class="open" autocomplete="off">
     <label for="path">File on disk</label>
     <div class="field">
       <input id="path" name="path" type="text" placeholder="/work/bb1234/run1/tas.nc"
-             spellcheck="false" autocapitalize="off" required>
-      <button type="submit" class="primary" id="go">Get Zarr URL</button>
+             spellcheck="false" autocapitalize="off">
+      <button type="submit" class="primary" id="go">Inspect</button>
+      <button type="button" class="ghost add" id="add">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+        Add
+      </button>
     </div>
-    <div class="dirs" id="dirs" hidden></div>
+    <p class="hint">Inspect one file, or add several to join them into one store.
+      Patterns work too: <code>*</code>, <code>?</code> and <code>[…]</code> match within one
+      directory, as in a shell.</p>
   </form>
 
+  <div class="dirs" id="dirs" hidden></div>
+
+  <section id="joining" class="joining" hidden aria-labelledby="join-count">
+    <header>
+      <h2 id="join-count"></h2>
+      <button type="button" class="ghost" id="clear">Clear</button>
+    </header>
+    <ul id="join-list"></ul>
+    <form id="join" class="join-row" autocomplete="off">
+      <label for="concat">Join along</label>
+      <input id="concat" list="dims" value="time" spellcheck="false" autocapitalize="off" required>
+      <datalist id="dims"><option value="time"></option></datalist>
+      <button type="submit" class="primary" id="join-go">Join files</button>
+    </form>
+  </section>
+
   <p id="status" class="status" role="status" aria-live="polite"></p>
+
+  <section id="progress" class="progress" hidden>
+    <div class="bar"><span id="bar"></span></div>
+    <span id="progress-text"></span>
+  </section>
+
+  <section id="problems" class="problems" hidden>
+    <h2 id="problems-title"></h2>
+    <p class="hint" id="problems-base"></p>
+    <table>
+      <thead><tr><th>File</th><th>Problem</th></tr></thead>
+      <tbody id="problems-rows"></tbody>
+    </table>
+  </section>
 
   <section id="result" class="result" hidden>
     <article class="card">
@@ -66,6 +103,13 @@
         <span class="badge" id="access"></span>
         <span class="timing" id="timing"></span>
       </header>
+      <div class="joined" id="joined" hidden>
+        <p id="joined-dims"></p>
+        <details id="joined-notes" hidden>
+          <summary></summary>
+          <ul></ul>
+        </details>
+      </div>
       <dl class="urls">
         <div>
           <dt>Python <span>xarray, zarr-python</span></dt>

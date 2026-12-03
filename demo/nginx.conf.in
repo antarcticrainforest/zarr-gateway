@@ -106,6 +106,11 @@ http {
             proxy_pass http://zarr_gateway;
         }
 
+        # Joined stores whose files are all public.
+        location /a/-/ {
+            proxy_pass http://zarr_gateway;
+        }
+
         location /s/ {
             proxy_pass http://zarr_gateway;
         }
@@ -116,6 +121,18 @@ http {
             }
             # The trailing "?" drops whatever query the browser sent.
             rewrite ^ /api/links?token=@TOKEN@? break;
+            proxy_pass http://zarr_gateway;
+        }
+
+        # Joining files: asking (POST) and how it is going (GET .../{id}).
+        location /api/aggregates {
+            limit_except GET POST {
+                deny all;
+            }
+            # The token replaces any query; other paths end at the 404
+            # (break skips it for the two that match).
+            rewrite ^(/api/aggregates(/[0-9a-f]+)?)$ $1?token=@TOKEN@? break;
+            return 404;
             proxy_pass http://zarr_gateway;
         }
 

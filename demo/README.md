@@ -80,6 +80,18 @@ everything else it asks the gateway for a signed link, valid for one day
 `?path=/work/...` in the page's address opens a file right away, so you can
 prepare the files to show as bookmarks.
 
+**Add** puts the path into a list instead, to join several files into one
+store. Add files one by one, or patterns (`/work/bb1234/era5/*/r1i1p1/*_202[0-4]*.nc`;
+Enter adds a pattern, as it cannot be inspected on its own), or paste
+several lines at once. Pick the dimension to join along (the first file's
+dimensions are suggested) and press **Join files**: the page shows how
+many headers the gateway has read. If the files do not fit together, a
+table lists every problem with its file; otherwise you get the same card
+as for one file, with the dimensions, the variables and what was left out.
+The list is kept in the page's address (`join=`), so a reload or a
+bookmark brings it back.
+Joined stores live in `demo/run/aggregates/` and go after 30 days unused.
+
 ## Showing it to others
 
 By default nginx listens on loopback only. Three ways to reach it:
@@ -146,7 +158,9 @@ $ scp target/x86_64-unknown-linux-gnu/release/zarr-gateway levante:.local/bin/
 There, install `demo.toml` (port, directories, token; mode 600) and the user
 unit `zarr-gateway@.service`, then
 `systemctl --user enable --now zarr-gateway@demo`. The comments in both
-files have the steps.
+files have the steps. For joining files, add an `[aggregates]`
+section with a `dir` to that config (see the main README); without it the
+page says the gateway does not join files.
 
 A user unit on a compute node needs a running user systemd instance, and
 lingering to survive your logout, which sites may not allow; Slurm may also

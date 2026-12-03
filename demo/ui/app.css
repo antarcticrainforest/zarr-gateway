@@ -42,6 +42,9 @@
 
 * { box-sizing: border-box; }
 
+/* Elements with their own display (grid, flex) hide too. */
+[hidden] { display: none !important; }
+
 html { background: var(--bg); }
 
 body {
@@ -200,7 +203,87 @@ main {
   border-radius: 7px;
 }
 
+/* Inspect or add */
+
+.add svg { width: 1rem; height: 1rem; fill: none; stroke: currentColor; stroke-width: 2.2; vertical-align: -0.15rem; }
+.field .ghost { padding-inline: 0.9rem; }
+.hint { margin: 0.45rem 0 0; font-size: 0.85rem; color: var(--muted); }
+.hint code { font-size: 0.85em; color: var(--text); }
+
+.joining {
+  margin-top: 1.2rem;
+  padding: 0.9rem 1.1rem 1rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.joining header { display: flex; align-items: center; gap: 0.75rem; }
+.joining h2 { margin: 0; font-size: 0.95rem; font-weight: 650; }
+.joining header .ghost { margin-left: auto; padding: 0.15rem 0.6rem; font-size: 0.85rem; }
+.joining ul { list-style: none; margin: 0.7rem 0 0; padding: 0; }
+.joining li {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.3rem 0;
+  border-top: 1px solid var(--line);
+}
+.joining li code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; font-size: 0.85rem; }
+.joining li small { color: var(--accent-strong); font-size: 0.75rem; }
+.joining li button {
+  padding: 0 0.45rem;
+  line-height: 1.5;
+  color: var(--muted);
+  background: none;
+  border-color: transparent;
+}
+.joining li button:hover { color: var(--bad); border-color: transparent; }
+.join-row { display: flex; align-items: center; flex-wrap: wrap; gap: 0.6rem; margin-top: 0.8rem; }
+.join-row label {
+  margin-left: auto;
+  font-size: 0.8rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.join-row input {
+  width: 9rem;
+  padding: 0.5rem 0.7rem;
+  font: 0.95rem var(--mono);
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+
+.progress { display: flex; align-items: center; gap: 0.9rem; margin: -0.4rem 0 1rem; font-size: 0.9rem; color: var(--muted); }
+.progress .bar { flex: 0 1 22rem; height: 8px; background: var(--raised); border-radius: 4px; overflow: hidden; }
+.progress .bar span { display: block; height: 100%; width: 0; background: var(--accent); transition: width 0.3s; }
+
+.problems {
+  margin-bottom: 1.25rem;
+  padding: 1rem 1.2rem;
+  background: var(--bad-soft);
+  border: 1px solid color-mix(in srgb, var(--bad) 35%, transparent);
+  border-radius: var(--radius);
+}
+.problems h2 { margin: 0; font-size: 1.05rem; color: var(--bad); }
+.problems .hint code { color: var(--text); }
+.problems table { width: 100%; margin-top: 0.8rem; border-collapse: collapse; font-size: 0.88rem; }
+.problems th { text-align: left; font-weight: 600; color: var(--muted); padding: 0 0.8rem 0.4rem 0; }
+.problems td { vertical-align: top; padding: 0.4rem 0.8rem 0.4rem 0; border-top: 1px solid var(--line); }
+.problems td:first-child { font-family: var(--mono); font-size: 0.82rem; white-space: nowrap; }
+
+.joined { margin: -0.3rem 0 1rem; font-size: 0.9rem; color: var(--muted); }
+.joined p { margin: 0; }
+.joined details { margin-top: 0.3rem; }
+.joined summary { cursor: pointer; }
+.joined ul { margin: 0.3rem 0 0; padding-left: 1.2rem; }
+
 /* Result */
+
+#store-name.plain, #globe-title.plain { font-family: var(--font); }
 
 .result { display: grid; gap: 1.25rem; }
 

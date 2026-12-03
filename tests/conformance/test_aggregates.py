@@ -1,0 +1,223 @@
+"""Joining many files into one store over HTTP, compared with xarray."""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+import pytest
+import xarray as xr
+
+from conftest import HERE, TOKEN, _start, gateway_binary
+from test_links import KEY, write_config
+
+MAX_FILES = 40
+
+
+@pytest.fixture(scope="module")
+def site(tmp_path_factory):
+    """Served files to join, a public prefix, links on, aggregates on."""
+    base = tmp_path_factory.mktemp("joins")
+    data = base / "data"
+    subprocess.run([sys.executable, str(HERE / "make_aggregates.py"), str(data)], check=True)
+    many = data / "many"
+    many.mkdir()
+    for i in range(MAX_FILES + 1):
+        (many / f"f{i:02d}.nc").write_bytes(b"")
+    outside = base / "outside"
+    outside.mkdir()
+    shutil.copy(data / "public/tas_2023.nc", outside / "tas.nc")
+    config = write_config(base / "gateway.toml", f"""
+token = "{TOKEN}"
+dirs = ["data"]
+public = ["data/public"]
+
+[links]
+allow_public = true
+key = "{KEY}"
+
+[aggregates]
+dir = "joined"
+max_files = {MAX_FILES}
+""")
+    proc, url = _start(gateway_binary(), [], ["--config", str(config)])
+    yield url, data, base
+    proc.terminate()
+    proc.wait(timeout=10)
+
+
+def call(url, body=None, token=TOKEN):
+    """POST `body` (or GET without one) with the token; (status, headers, JSON or text)."""
+    sep = "&" if "?" in url else "?"
+    req = urllib.request.Request(
+        f"{url}{sep}token={urllib.parse.quote(token)}",
+        data=None if body is None else json.dumps(body).encode(),
+        method="GET" if body is None else "POST",
+        headers={"content-type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            status, headers, raw = r.status, r.headers, r.read()
+    except urllib.error.HTTPError as e:
+        status, headers, raw = e.code, e.headers, e.read()
+    headers = {k.lower(): v for k, v in headers.items()}
+    try:
+        return status, headers, json.loads(raw)
+    except ValueError:
+        return status, headers, raw.decode(errors="replace")
+
+
+def join(url, timeout=60, **body):
+    """Ask for an aggregate and wait until it is built (or failed)."""
+    status, headers, answer = call(f"{url}/api/aggregates", body)
+    assert status in (200, 201), answer
+    deadline = time.time() + timeout
+    while answer["status"] == "building":
+        assert time.time() < deadline, answer
+        time.sleep(0.2)
+        status, _, answer = call(url + answer["status_url"])
+        assert status == 200, answer
+    return answer
+
+
+def reference(*dirs):
+    """What xarray makes of the same files: per directory along time, then merged."""
+    parts = [xr.open_mfdataset(sorted(glob.glob(f"{d}/*.nc")), combine="by_coords",
+                               combine_attrs="drop_conflicts") for d in dirs]
+    return xr.merge(parts, join="outer", combine_attrs="drop_conflicts").load()
+
+
+def same(ds, ref):
+    return ds.load().drop_attrs().identical(ref.drop_attrs())
+
+
+def test_files_join_like_xarray(site):
+    url, data, _ = site
+    files = sorted(str(p) for p in (data / "era5").glob("*/*.nc"))
+    status, headers, first = call(f"{url}/api/aggregates", {"files": files})
+    assert status in (200, 201)
+    assert headers["location"] == f"/api/aggregates/{first['id']}"
+    ready = join(url, files=files)
+    assert ready["status"] == "ready", ready
+    assert ready["files"] == 9 and ready["dims"]["time"] == 35
+    assert set(ready["variables"]) == {"a_tas", "b_ta", "zmla"}
+    assert any("comment" in w for w in ready["warnings"])
+    ref = reference(*sorted((data / "era5").iterdir()))
+    for profile in ("python", "browser"):
+        ds = xr.open_zarr(f"{url}/a/{TOKEN}/{profile}/{ready['store']}", consolidated=True)
+        assert same(ds, ref), profile
+        assert ds.attrs["source"] == "test" and "history" not in ds.attrs
+
+
+def test_patterns_give_the_same_aggregate(site):
+    url, data, _ = site
+    files = sorted(str(p) for p in (data / "era5").glob("*/*.nc"))
+    by_files = join(url, files=files)
+    by_pattern = join(url, patterns=[f"{data}/era5/*/*_202[3-5].nc"])
+    assert by_pattern["id"] == by_files["id"]
+    # Already built: answered at once.
+    status, _, answer = call(f"{url}/api/aggregates", {"patterns": [f"{data}/era5/*/*.nc"]})
+    assert (status, answer["status"]) == (200, "ready")
+    # Another dimension is another aggregate.
+    assert join(url, files=files, concat_dim="lat")["id"] != by_files["id"]
+
+
+def test_units_bounds_and_compressed_chunks(site):
+    url, data, _ = site
+    ready = join(url, patterns=[f"{data}/zlib/*.nc"])
+    assert ready["status"] == "ready", ready
+    ds = xr.open_zarr(f"{url}/a/{TOKEN}/python/{ready['store']}", consolidated=True)
+    assert same(ds, reference(data / "zlib"))
+    assert ds.time.encoding["units"] == "days since 2023-01-01"
+
+
+def test_every_problem_is_listed(site):
+    url, data, _ = site
+    failed = join(url, patterns=[f"{data}/gap/*/*.nc"])
+    assert failed["status"] == "failed"
+    [problem] = failed["errors"]
+    assert problem["file"] == str(data / "gap/zmla/zmla_2024.nc")
+    assert "2024-06-01" in problem["reason"]
+    status, _, _ = call(f"{url}/a/{TOKEN}/python/{failed['store']}/.zmetadata")
+    assert status == 404
+
+
+def test_requests_are_checked(site):
+    url, data, base = site
+    post = lambda body: call(f"{url}/api/aggregates", body)
+    status, _, answer = post({"files": [str(data / "era5/zmla/zmla_2023.nc"), str(data / "nope.nc")]})
+    assert status == 400 and answer["errors"][0]["file"].endswith("nope.nc")
+    assert post({"files": [str(base / "outside/tas.nc")]})[0] == 403
+    assert post({"patterns": [f"{base}/outside/*.nc"]})[0] == 403
+    assert post({"patterns": [f"{data}/../outside/*.nc"]})[0] == 400
+    assert post({"patterns": [f"{data}/**/*.nc"]})[0] == 400
+    assert post({"patterns": [f"{data}/era5/*/*.grib"]})[0] == 400
+    assert post({"patterns": ["era5/*/*.nc"]})[0] == 400
+    assert post({})[0] == 400
+    assert post({"files": [str(data / "era5/zmla/zmla_2023.nc")], "concat_dim": ""})[0] == 400
+    status, _, answer = post({"patterns": [f"{data}/many/*.nc"]})
+    assert status == 413, answer
+    assert post({"files": [str(data / "era5/zmla/zmla_2023.nc")]})[0] in (200, 201)
+    assert call(f"{url}/api/aggregates", {"patterns": [f"{data}/zlib/*.nc"]}, token="wrong")[0] == 401
+
+
+def test_who_may_read(site):
+    url, data, _ = site
+    private = join(url, patterns=[f"{data}/zlib/*.nc"])
+    public = join(url, patterns=[f"{data}/public/*.nc"])
+    get = lambda path: call(url + path, token="")[0]
+    assert get(f"/a/-/python/{private['store']}/.zmetadata") == 401
+    assert get(f"/a/-/python/{public['store']}/.zmetadata") == 200
+    assert get(f"/a/-/python/{'0' * 32}.zarr/.zmetadata") == 401
+    assert get(f"/a/{TOKEN}/python/{'0' * 32}.zarr/.zmetadata") == 404
+    assert get(f"/a/{TOKEN}/python/nonsense.zarr") == 404
+    assert call(f"{url}/api/aggregates/{'0' * 32}")[0] == 404
+    assert call(f"{url}/api/aggregates/{private['id']}", token="wrong")[0] == 401
+
+
+def test_signed_links_open_aggregates(site):
+    url, data, _ = site
+    ready = join(url, patterns=[f"{data}/zlib/*.nc"])
+    status, _, made = call(f"{url}/api/links", {"aggregate": ready["id"], "expires": 1})
+    assert status == 200, made
+    assert made["browser"].endswith(f"/browser/{ready['store']}")
+    ds = xr.open_zarr(url + made["python"], consolidated=True)
+    assert same(ds, reference(data / "zlib"))
+    assert call(f"{url}/api/links", {"aggregate": "0" * 32})[0] == 404
+    assert call(f"{url}/api/links", {"aggregate": ready["id"], "path": "/x.nc"})[0] == 400
+    # The aggregate is kept at least as long as the link lives.
+    stored = Path(site[2]) / "joined" / f"{ready['id']}.json"
+    assert stored.stat().st_mtime > time.time() + 0.9 * 86400
+
+
+def test_changed_files_are_noticed(site):
+    url, data, base = site
+    work = data / "changing"
+    shutil.copytree(data / "public", work)
+    ready = join(url, patterns=[f"{work}/*.nc"])
+    store = f"{url}/a/{TOKEN}/python/{ready['store']}"
+    assert call(f"{store}/tas/0.0.0")[0] == 200
+    with open(work / "tas_2024.nc", "ab") as f:
+        f.write(b"\0" * 100)
+    time.sleep(5.5)  # opened files are trusted for 5 s
+    status, _, answer = call(f"{store}/tas/12.0.0")
+    assert status == 409, answer
+    # Asking again builds it anew from the files as they are now.
+    status, _, again = call(f"{url}/api/aggregates", {"patterns": [f"{work}/*.nc"]})
+    assert status == 201, again
+    assert join(url, patterns=[f"{work}/*.nc"])["status"] == "ready"
+    assert call(f"{store}/tas/12.0.0")[0] == 200
+
+
+def test_aggregates_off(gateway):
+    status, _, answer = call(f"{gateway.base}/api/aggregates", {"files": ["/x.nc"]})
+    assert status == 501, answer

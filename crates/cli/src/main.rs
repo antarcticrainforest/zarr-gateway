@@ -258,6 +258,7 @@ fn serve(
         .map(|d| zarr_gateway_server::Root::new(d))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let links = config.links.settings()?;
+    let aggregates = config.aggregates.settings()?;
     let encoding = zarr_gateway_core::EncodingOptions {
         python: match python_codec {
             Some(codec) => codec,
@@ -301,6 +302,14 @@ fn serve(
                 links.default_expiry, links.max_expiry
             );
         }
+        if let Some(dir) = &aggregates.dir {
+            let kept = if aggregates.keep_unused == 0.0 {
+                "kept".to_string()
+            } else {
+                format!("deleted after {} days unused", aggregates.keep_unused)
+            };
+            println!("Joins:   {} ({kept})", dir.display());
+        }
         println!("Portal:  http://{host}:{}/?token={url_token}", addr.port());
         println!(
             "Zarr:    http://{host}:{}/z/{url_token}/{{python|browser}}/{{absolute path without extension}}.zarr",
@@ -315,6 +324,7 @@ fn serve(
             token,
             links,
             encoding,
+            aggregates,
         };
         zarr_gateway_server::serve(config, listener).await
     })

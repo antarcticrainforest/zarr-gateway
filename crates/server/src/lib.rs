@@ -9,6 +9,9 @@
 //! GET  /z/{token}/{profile}/{path}.zarr/{key}    Zarr v2 keys of one file
 //! GET  /s/{link}/{profile}/{name}.zarr/{key}     the same through a signed link
 //! POST /api/links?token=...                      create a signed link
+//! POST /api/aggregates?token=...                 join many files into one store
+//! GET  /api/aggregates/{id}?token=...            how the join is going
+//! GET  /a/{token}/{profile}/{id}.zarr/{key}      Zarr v2 keys of a joined store
 //! GET  /healthz
 //! GET /openapi.json                              this API as OpenAPI 3.1
 //! GET /docs                                      the same, rendered
@@ -23,6 +26,7 @@
 //! Files under a public prefix need no token (`-` in its place); a signed
 //! link (see [`links`]) opens one file for anyone until it expires.
 
+pub mod aggregates;
 mod cache;
 pub mod links;
 mod portal;
@@ -45,6 +49,8 @@ use zarr_gateway_core::Profile;
 use zarr_gateway_core::zarr_v2::encode_chunk;
 use zarr_gateway_formats::Allow;
 
+pub use aggregates::AggregateSettings;
+use aggregates::{Aggregates, Status};
 pub use cache::DatasetCache;
 use links::{Claims, Expiry, LinkKey};
 use utoipa::OpenApi;
@@ -62,10 +68,20 @@ config or printed by `zarr-gateway serve`. Files under public prefixes need no t
 and signed links open single files for anyone until they expire.",
         license(name = "BSD-3-Clause", identifier = "BSD-3-Clause"),
     ),
-    paths(zarr_path, link_path, create_link, portal_page, healthz),
+    paths(
+        zarr_path,
+        aggregate_path,
+        link_path,
+        create_link,
+        create_aggregate,
+        aggregate_status,
+        portal_page,
+        healthz
+    ),
     tags(
         (name = "zarr", description = "Zarr v2 stores, one per file"),
-        (name = "links", description = "Signed links that open one file for anyone until they expire"),
+        (name = "aggregates", description = "Many files joined into one store"),
+        (name = "links", description = "Signed links that open one file or aggregate for anyone until they expire"),
         (name = "portal", description = "Pages for people"),
     )
 )]
@@ -95,6 +111,8 @@ pub struct Config {
     pub links: LinkSettings,
     /// How chunks are encoded when they cannot be passed through.
     pub encoding: zarr_gateway_core::EncodingOptions,
+    /// Joining many files into one store.
+    pub aggregates: AggregateSettings,
 }
 
 /// Settings for signed links.
@@ -292,6 +310,8 @@ struct AppState {
     cache: DatasetCache,
     /// Store path in the URL -> file, for a few seconds.
     stores: moka::sync::Cache<String, Found>,
+    /// `None` when aggregates are off.
+    aggregates: Option<Arc<Aggregates>>,
 }
 
 fn store_cache() -> moka::sync::Cache<String, Found> {
@@ -332,10 +352,52 @@ fn reference_rule(
     }
 }
 
+/// Which files aggregates may read: files under the served directories.
+fn served_rule(roots: &[Root]) -> Allow {
+    let served: Vec<PathBuf> = roots.iter().map(|r| r.canonical.clone()).collect();
+    Allow::new(move |path: &Path| {
+        let full = path.canonicalize()?;
+        if served.iter().any(|d| full.starts_with(d)) {
+            Ok(full)
+        } else {
+            Err(zarr_gateway_core::Error::forbidden(format!(
+                "{} is outside the served directories",
+                path.display()
+            )))
+        }
+    })
+}
+
+/// Delete unused aggregates at start and every hour, on the current
+/// runtime (none in tests that only build the router).
+fn spawn_cleanup(aggregates: Arc<Aggregates>) {
+    if aggregates.settings.keep_unused == 0.0 {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        let mut every = tokio::time::interval(std::time::Duration::from_secs(3_600));
+        loop {
+            every.tick().await;
+            let worker = aggregates.clone();
+            match tokio::task::spawn_blocking(move || worker.clean()).await {
+                Ok(Ok(deleted)) if !deleted.is_empty() => {
+                    tracing::info!("deleted {} unused aggregates", deleted.len());
+                }
+                Ok(Err(e)) => tracing::warn!("cleaning up aggregates: {e}"),
+                _ => {}
+            }
+        }
+    });
+}
+
 /// The status for an error describing or reading a dataset.
 fn dataset_status(e: &zarr_gateway_core::Error, otherwise: StatusCode) -> StatusCode {
     match e {
         zarr_gateway_core::Error::Forbidden(_) => StatusCode::FORBIDDEN,
+        zarr_gateway_core::Error::Changed(_) => StatusCode::CONFLICT,
         _ => otherwise,
     }
 }
@@ -366,6 +428,24 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         _ => None,
     };
     let rule = reference_rule(&roots, &public);
+    let aggregates = match config.aggregates.dir {
+        Some(_) => {
+            let open: Vec<PathBuf> = public.iter().map(|r| r.canonical.clone()).collect();
+            let is_public = move |path: &Path| {
+                path.canonicalize()
+                    .is_ok_and(|full| open.iter().any(|d| full.starts_with(d)))
+            };
+            let aggregates = Arc::new(Aggregates::new(
+                config.aggregates.clone(),
+                served_rule(&roots),
+                Box::new(is_public),
+                config.encoding,
+            )?);
+            spawn_cleanup(aggregates.clone());
+            Some(aggregates)
+        }
+        None => None,
+    };
     let state = Arc::new(AppState {
         roots,
         public,
@@ -377,6 +457,7 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         },
         cache: DatasetCache::new(config.encoding).with_allow(rule),
         stores: store_cache(),
+        aggregates,
     });
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -391,7 +472,10 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         .route("/docs", get(|| async { Html(DOCS_PAGE) }))
         .route("/z/{token}/{profile}/{*path}", get(zarr_path))
         .route("/s/{link}/{profile}/{*rest}", get(link_path))
+        .route("/a/{token}/{profile}/{*path}", get(aggregate_path))
         .route("/api/links", post(create_link))
+        .route("/api/aggregates", post(create_aggregate))
+        .route("/api/aggregates/{id}", get(aggregate_status))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state))
@@ -751,11 +835,24 @@ async fn link_path(
             "expected /s/{link}/{profile}/{name}.zarr/{key}",
         );
     }
+    let access = Access::Link { expires: claims.e };
+    if let Some(id) = claims.p.strip_prefix(aggregates::LINK_CLAIM) {
+        let id = id.to_string();
+        return serve_aggregate(
+            &state,
+            id,
+            profile,
+            key.to_string(),
+            Some(access),
+            method,
+            headers,
+        )
+        .await;
+    }
     let file = match state.check_file(Path::new(&claims.p)) {
         Ok(file) => file,
         Err((status, msg)) => return error(status, format!("linked file: {msg}")),
     };
-    let access = Access::Link { expires: claims.e };
     serve_key(
         state,
         profile,
@@ -770,9 +867,13 @@ async fn link_path(
 
 #[derive(Deserialize, utoipa::ToSchema)]
 struct LinkRequest {
-    /// Absolute path of the file.
+    /// Absolute path of the file; or give `aggregate`.
+    #[serde(default)]
     #[schema(example = "/work/bb1234/run1/tas.nc")]
-    path: String,
+    path: Option<String>,
+    /// Id of a built aggregate, as returned by `POST /api/aggregates`.
+    #[serde(default)]
+    aggregate: Option<String>,
     /// Days the link stays valid; `-1` for never. Default: the gateway's
     /// `links.default_expiry`.
     #[serde(default)]
@@ -793,7 +894,8 @@ struct LinkResponse {
     expires_at: Option<u64>,
 }
 
-/// Create a signed link that opens one file for anyone until it expires.
+/// Create a signed link that opens one file, or one aggregate, for anyone
+/// until it expires.
 ///
 /// Needs the token, and `links.allow_public` in the gateway's config.
 #[utoipa::path(
@@ -807,7 +909,8 @@ struct LinkResponse {
         (status = 400, description = "Bad expiry, or longer than `links.max_expiry`"),
         (status = 401, description = "Missing or wrong token"),
         (status = 403, description = "Links are disabled, or the path is not under a served directory"),
-        (status = 404, description = "No such file"),
+        (status = 404, description = "No such file or aggregate"),
+        (status = 409, description = "The aggregate is still building"),
         (status = 422, description = "Not a netCDF, HDF5 or GRIB file nor kerchunk references, \
 or it cannot be parsed"),
     )
@@ -838,7 +941,16 @@ async fn create_link(
             ),
         );
     }
-    let file = match state.check_file(Path::new(&request.path)) {
+    if let Some(id) = request.aggregate.as_deref() {
+        if request.path.is_some() {
+            return error(StatusCode::BAD_REQUEST, "give path or aggregate, not both");
+        }
+        return link_aggregate(&state, key, id, expiry).await;
+    }
+    let Some(path) = request.path.as_deref() else {
+        return error(StatusCode::BAD_REQUEST, "give path or aggregate");
+    };
+    let file = match state.check_file(Path::new(path)) {
         Ok(file) => file,
         Err((status, msg)) => return error(status, msg),
     };
@@ -865,6 +977,546 @@ async fn create_link(
         expires_at: claims.e,
     })
     .into_response()
+}
+
+/// A signed link to a built aggregate. The aggregate is kept at least as
+/// long as the link lives.
+async fn link_aggregate(
+    state: &Arc<AppState>,
+    key: &LinkKey,
+    id: &str,
+    expiry: Expiry,
+) -> Response {
+    let Some(aggregates) = state.aggregates.clone() else {
+        return aggregates_off();
+    };
+    if !aggregates::is_id(id) {
+        return error(StatusCode::NOT_FOUND, "no such aggregate");
+    }
+    let claims = Claims::new(
+        Path::new(&format!("{}{id}", aggregates::LINK_CLAIM)),
+        links::now(),
+        expiry,
+    );
+    let until = claims
+        .e
+        .map(|e| std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(e));
+    let id = id.to_string();
+    let id2 = id.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        let status = aggregates.status(&id2);
+        if matches!(status, Ok(Status::Ready(_))) {
+            aggregates.keep_until(&id2, until);
+        }
+        status
+    })
+    .await;
+    match status {
+        Ok(Ok(Status::Ready(_))) => {}
+        Ok(Ok(Status::Building { .. })) => {
+            return error(StatusCode::CONFLICT, "the aggregate is still building");
+        }
+        Ok(Ok(_)) => return error(StatusCode::NOT_FOUND, "no such aggregate"),
+        Ok(Err(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+    let link = key.sign(&claims);
+    axum::Json(LinkResponse {
+        browser: format!("/s/{link}/browser/{id}.zarr"),
+        python: format!("/s/{link}/python/{id}.zarr"),
+        link,
+        expires_at: claims.e,
+    })
+    .into_response()
+}
+
+fn aggregates_off() -> Response {
+    error(
+        StatusCode::NOT_IMPLEMENTED,
+        "aggregates are off on this gateway: set `dir` in the [aggregates] section of its config",
+    )
+}
+
+/// Files to join into one store.
+#[derive(Deserialize, utoipa::ToSchema)]
+struct AggregateRequest {
+    /// Absolute paths of files.
+    #[serde(default)]
+    #[schema(example = json!(["/work/bb1234/run1/tas_2020.nc", "/work/bb1234/run1/tas_2021.nc"]))]
+    files: Vec<String>,
+    /// Absolute patterns, as in a shell: `*`, `?` and `[...]` match within
+    /// one directory level (`**` is refused) and never names starting with
+    /// a dot. Matching starts in a served directory.
+    #[serde(default)]
+    #[schema(example = json!(["/work/bb1234/run1/*/tas_*.nc"]))]
+    patterns: Vec<String>,
+    /// The dimension to join along.
+    #[serde(default = "default_concat_dim")]
+    #[schema(example = "time")]
+    concat_dim: String,
+}
+
+fn default_concat_dim() -> String {
+    "time".to_string()
+}
+
+/// Why a file or pattern was refused or cannot be joined.
+#[derive(Serialize, utoipa::ToSchema)]
+struct FileProblem {
+    /// The file or pattern; absent for problems of no single file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+    reason: String,
+}
+
+/// Where an aggregate stands.
+#[derive(Serialize, utoipa::ToSchema)]
+struct AggregateStatus {
+    /// The same files and options always give the same id.
+    #[schema(example = "3f2a9c0d41b87e65a1c0e9f4d2b7a815")]
+    id: String,
+    /// `building`, `ready` or `failed`.
+    status: String,
+    /// The store's name in `/a/{token}/{profile}/{store}`. Or make a signed
+    /// link: `POST /api/links` with `aggregate`.
+    #[schema(example = "3f2a9c0d41b87e65a1c0e9f4d2b7a815.zarr")]
+    store: String,
+    /// Where to ask how it is going (add `?token=`).
+    status_url: String,
+    /// Number of files.
+    files: usize,
+    /// While building: files read so far.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files_read: Option<usize>,
+    /// When ready: the size of each dimension.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dims: Option<std::collections::BTreeMap<String, u64>>,
+    /// When ready: the arrays that are not coordinates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    variables: Option<Vec<String>>,
+    /// When ready: attributes dropped because files differ, and the like.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+    /// When failed: why the files cannot be joined, every problem with its file.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    errors: Vec<FileProblem>,
+}
+
+impl AggregateStatus {
+    fn new(id: &str, status: &Status) -> Option<Self> {
+        let mut s = AggregateStatus {
+            id: id.to_string(),
+            status: String::new(),
+            store: format!("{id}.zarr"),
+            status_url: format!("/api/aggregates/{id}"),
+            files: 0,
+            files_read: None,
+            dims: None,
+            variables: None,
+            warnings: Vec::new(),
+            errors: Vec::new(),
+        };
+        match status {
+            Status::Building { read, total } => {
+                s.status = "building".into();
+                s.files = *total;
+                s.files_read = Some(*read);
+            }
+            Status::Failed { problems, total } => {
+                s.status = "failed".into();
+                s.files = *total;
+                s.errors = problems
+                    .iter()
+                    .map(|p| FileProblem {
+                        file: p.file.as_ref().map(|f| f.display().to_string()),
+                        reason: p.reason.clone(),
+                    })
+                    .collect();
+            }
+            Status::Ready(opened) => {
+                let (dims, variables) = opened.summary();
+                s.status = "ready".into();
+                s.files = opened.aggregate.files.len();
+                s.dims = Some(dims);
+                s.variables = Some(variables);
+                s.warnings = opened.aggregate.warnings.clone();
+            }
+            Status::Unknown => return None,
+        }
+        Some(s)
+    }
+}
+
+/// A refusal: status, message and the files it concerns.
+type Rejection = (StatusCode, String, Vec<FileProblem>);
+
+fn reject((status, message, errors): Rejection) -> Response {
+    (
+        status,
+        axum::Json(json!({"error": message, "errors": errors})),
+    )
+        .into_response()
+}
+
+impl AppState {
+    /// The files a request names, sorted and canonical. Files must be data
+    /// files under the served directories; patterns are matched from a
+    /// served directory, and what they match outside one is skipped.
+    fn expand(
+        &self,
+        files: &[String],
+        patterns: &[String],
+        max: usize,
+    ) -> Result<Vec<PathBuf>, Rejection> {
+        let mut found = std::collections::BTreeSet::new();
+        let (mut forbidden, mut missing) = (Vec::new(), Vec::new());
+        let problem = |file: &str, reason: &str| FileProblem {
+            file: Some(file.to_string()),
+            reason: reason.to_string(),
+        };
+        let too_many = || {
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "more than {max} files, the most this gateway joins (aggregates.max_files)"
+                ),
+                Vec::new(),
+            )
+        };
+        for file in files {
+            match self.check_file(Path::new(file)) {
+                Ok(full) => {
+                    found.insert(full);
+                }
+                Err((StatusCode::FORBIDDEN, msg)) => forbidden.push(problem(file, &msg)),
+                Err((_, msg)) => missing.push(problem(file, &msg)),
+            }
+        }
+        let options = glob::MatchOptions {
+            case_sensitive: true,
+            require_literal_separator: true,
+            require_literal_leading_dot: true,
+        };
+        let magic = |c: &Component| c.as_os_str().to_string_lossy().contains(['*', '?', '[']);
+        for pattern in patterns {
+            let path = Path::new(pattern);
+            if !path.is_absolute()
+                || pattern.contains("**")
+                || path
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+            {
+                missing.push(problem(
+                    pattern,
+                    "patterns must be absolute, without `..` or `**`",
+                ));
+                continue;
+            }
+            // Matching reads the directories from the first wildcard on, so
+            // the part before it must be served.
+            let fixed: PathBuf = path.components().take_while(|c| !magic(c)).collect();
+            let served = |p: &Path| self.roots.iter().any(|r| p.starts_with(&r.canonical));
+            if !self.lexically_inside(&fixed)
+                || fixed.canonicalize().is_ok_and(|full| !served(&full))
+            {
+                forbidden.push(problem(pattern, "path is not under a served directory"));
+                continue;
+            }
+            let entries = match glob::glob_with(pattern, options) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    missing.push(problem(pattern, &format!("bad pattern: {}", e.msg)));
+                    continue;
+                }
+            };
+            let mut matched = 0usize;
+            for entry in entries.flatten() {
+                if let Ok(full) = self.check_file(&entry) {
+                    matched += 1;
+                    found.insert(full);
+                    if found.len() > max {
+                        return Err(too_many());
+                    }
+                }
+            }
+            if matched == 0 {
+                missing.push(problem(pattern, "no data files match"));
+            }
+        }
+        if !forbidden.is_empty() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "not under a served directory".into(),
+                forbidden,
+            ));
+        }
+        if !missing.is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "missing files".into(), missing));
+        }
+        if found.len() > max {
+            return Err(too_many());
+        }
+        if found.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "give files or patterns".into(),
+                Vec::new(),
+            ));
+        }
+        Ok(found.into_iter().collect())
+    }
+}
+
+/// Join files into one store.
+///
+/// Expands the patterns and checks that the files exist, then answers at
+/// once while the files are read and checked in the background. Poll the
+/// status until it is `ready`, or `failed` with every problem. Asking again
+/// for the same files gives the same id: the stored aggregate if no file
+/// changed since, otherwise a new build.
+#[utoipa::path(
+    post,
+    path = "/api/aggregates",
+    tag = "aggregates",
+    params(("token" = String, Query, description = "Access token; `-` when started with `--no-token`")),
+    request_body = AggregateRequest,
+    responses(
+        (status = 201, description = "A build started; `Location` is the status URL", body = AggregateStatus),
+        (status = 200, description = "Already built from these unchanged files, or being built", body = AggregateStatus),
+        (status = 400, description = "Missing files, patterns that match nothing or a bad pattern; \
+`errors` lists each"),
+        (status = 401, description = "Missing or wrong token"),
+        (status = 403, description = "Files or patterns outside the served directories; `errors` lists each"),
+        (status = 413, description = "More files than `aggregates.max_files`"),
+        (status = 501, description = "Aggregates are off: no `[aggregates]` directory in the config"),
+    )
+)]
+async fn create_aggregate(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    axum::Json(request): axum::Json<AggregateRequest>,
+) -> Response {
+    if !state.token_ok(query.get("token").map(String::as_str)) {
+        return unauthorized();
+    }
+    let Some(aggregates) = state.aggregates.clone() else {
+        return aggregates_off();
+    };
+    if request.concat_dim.is_empty() || request.concat_dim.contains('/') {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "concat_dim must be a dimension name",
+        );
+    }
+    let runtime = tokio::runtime::Handle::current();
+    let state2 = state.clone();
+    let result =
+        tokio::task::spawn_blocking(move || -> Result<(String, bool, Status), Box<Response>> {
+            let max = aggregates.settings.max_files;
+            let files = state2
+                .expand(&request.files, &request.patterns, max)
+                .map_err(|r| Box::new(reject(r)))?;
+            let internal = |e: zarr_gateway_core::Error| {
+                Box::new(error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+            };
+            let (id, started) = aggregates
+                .request(files, request.concat_dim, &runtime)
+                .map_err(internal)?;
+            let status = aggregates.status(&id).map_err(internal)?;
+            Ok((id, started, status))
+        })
+        .await;
+    let (id, started, status) = match result {
+        Ok(Ok(found)) => found,
+        Ok(Err(response)) => return *response,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let Some(body) = AggregateStatus::new(&id, &status) else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "the aggregate vanished");
+    };
+    let code = if started {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    let mut response = (code, axum::Json(body)).into_response();
+    if let Ok(location) = HeaderValue::from_str(&format!("/api/aggregates/{id}")) {
+        response.headers_mut().insert(header::LOCATION, location);
+    }
+    response
+}
+
+/// How joining files is going.
+#[utoipa::path(
+    get,
+    path = "/api/aggregates/{id}",
+    tag = "aggregates",
+    params(
+        ("id" = String, Path, description = "As returned by `POST /api/aggregates`"),
+        ("token" = String, Query, description = "Access token; `-` when started with `--no-token`"),
+    ),
+    responses(
+        (status = 200, description = "`building` with `files_read`, `ready` with dimensions and \
+variables, or `failed` with every problem", body = AggregateStatus),
+        (status = 401, description = "Missing or wrong token"),
+        (status = 404, description = "No such aggregate: never asked for, deleted after going \
+unused, or failed before the gateway restarted. Ask for it again."),
+        (status = 501, description = "Aggregates are off"),
+    )
+)]
+async fn aggregate_status(
+    State(state): State<Arc<AppState>>,
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if !state.token_ok(query.get("token").map(String::as_str)) {
+        return unauthorized();
+    }
+    let Some(aggregates) = state.aggregates.clone() else {
+        return aggregates_off();
+    };
+    if !aggregates::is_id(&id) {
+        return error(StatusCode::NOT_FOUND, "no such aggregate");
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        aggregates
+            .status(&id)
+            .map(|status| AggregateStatus::new(&id, &status))
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(body))) => axum::Json(body).into_response(),
+        Ok(Ok(None)) => error(StatusCode::NOT_FOUND, "no such aggregate; ask for it again"),
+        Ok(Err(e)) => error(
+            dataset_status(&e, StatusCode::INTERNAL_SERVER_ERROR),
+            e.to_string(),
+        ),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// A Zarr v2 key of an aggregate: metadata as JSON, chunks as bytes.
+///
+/// Works like `/z/...`. Aggregates whose files all lie under public prefixes
+/// need no token (`-`).
+#[utoipa::path(
+    get,
+    path = "/a/{token}/{profile}/{path}",
+    tag = "aggregates",
+    params(
+        ("token" = String, Path, description = "Access token; `-` for aggregates of public files"),
+        ("profile" = String, Path, example = "python", description = "`python` or `browser`, as for `/z/`"),
+        ("path" = String, Path, example = "3f2a9c0d41b87e65a1c0e9f4d2b7a815.zarr/.zmetadata",
+         description = "`{id}.zarr`, then optionally `/` and a Zarr v2 key"),
+    ),
+    responses(
+        (status = 200, description = "Metadata (JSON) or chunk (bytes), as for `/z/`"),
+        (status = 304, description = "Unchanged since the `If-None-Match` ETag"),
+        (status = 401, description = "Missing or wrong token; without it, every other failure \
+is reported as 401"),
+        (status = 404, description = "No such aggregate or key, or the aggregate could not be built"),
+        (status = 409, description = "An input file changed since the aggregate was built; ask for it again"),
+        (status = 503, description = "Still building; `Retry-After` says when to try again"),
+    )
+)]
+async fn aggregate_path(
+    State(state): State<Arc<AppState>>,
+    UrlPath((token, profile, path)): UrlPath<(String, String, String)>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(profile) = profile.parse::<Profile>() else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "profile must be 'python' or 'browser'",
+        );
+    };
+    let authed = state.token_ok(Some(&token));
+    let path = path.strip_suffix('/').unwrap_or(&path);
+    let (store, key) = path.split_once('/').unwrap_or((path, ""));
+    let Some(id) = store
+        .strip_suffix(".zarr")
+        .filter(|id| aggregates::is_id(id))
+    else {
+        return if authed {
+            error(
+                StatusCode::NOT_FOUND,
+                "expected /a/{token}/{profile}/{id}.zarr/{key}",
+            )
+        } else {
+            unauthorized()
+        };
+    };
+    let access = authed.then_some(Access::Private);
+    serve_aggregate(
+        &state,
+        id.to_string(),
+        profile,
+        key.to_string(),
+        access,
+        method,
+        headers,
+    )
+    .await
+}
+
+/// Serve `key` of the aggregate `id`. `access` says how the caller got in;
+/// `None`: only if all its files are public, and without saying why not.
+async fn serve_aggregate(
+    state: &Arc<AppState>,
+    id: String,
+    profile: Profile,
+    key: String,
+    access: Option<Access>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let hidden = access.is_none();
+    let Some(aggregates) = state.aggregates.clone() else {
+        return if hidden {
+            unauthorized()
+        } else {
+            aggregates_off()
+        };
+    };
+    let status = match tokio::task::spawn_blocking(move || aggregates.status(&id)).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(_)) if hidden => return unauthorized(),
+        Ok(Err(e)) => {
+            return error(
+                dataset_status(&e, StatusCode::INTERNAL_SERVER_ERROR),
+                e.to_string(),
+            );
+        }
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let opened = match status {
+        Status::Ready(opened) => opened,
+        _ if hidden => return unauthorized(),
+        Status::Building { .. } => {
+            return Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(header::RETRY_AFTER, "2")
+                .body(Body::from("the aggregate is still building"))
+                .unwrap();
+        }
+        Status::Failed { .. } => {
+            return error(
+                StatusCode::NOT_FOUND,
+                "the aggregate could not be built; its status says why",
+            );
+        }
+        Status::Unknown => {
+            return error(StatusCode::NOT_FOUND, "no such aggregate; ask for it again");
+        }
+    };
+    let access = match access {
+        Some(access) => access,
+        None if opened.public => Access::Public,
+        None => return unauthorized(),
+    };
+    let loaded = opened.loaded.clone();
+    serve_with(profile, key, access, method, headers, move || Ok(loaded)).await
 }
 
 /// Who may read a response, which decides its `Cache-Control`.
@@ -920,19 +1572,37 @@ async fn serve_key(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
+    let load = move || {
+        state.cache.get(&path).map_err(|e| {
+            (
+                dataset_status(&e, StatusCode::UNPROCESSABLE_ENTITY),
+                e.to_string(),
+            )
+        })
+    };
+    serve_with(profile, key, access, method, headers, load).await
+}
+
+/// Serve `key` of the dataset `load` gives (a file or an aggregate); an
+/// empty key is `.zmetadata`.
+async fn serve_with<L>(
+    profile: Profile,
+    key: String,
+    access: Access,
+    method: Method,
+    headers: HeaderMap,
+    load: L,
+) -> Response
+where
+    L: FnOnce() -> Result<Arc<cache::Loaded>, (StatusCode, String)> + Send + 'static,
+{
     let key = if key.is_empty() {
         ".zmetadata".to_string()
     } else {
         key
     };
-    let state2 = state.clone();
     let result = tokio::task::spawn_blocking(move || -> Lookup {
-        let loaded = state2.cache.get(&path).map_err(|e| {
-            (
-                dataset_status(&e, StatusCode::UNPROCESSABLE_ENTITY),
-                e.to_string(),
-            )
-        })?;
+        let loaded = load()?;
         let view = loaded.view(profile);
         let etag = format!("\"{}-{}-{}\"", loaded.identity.tag(), profile, key);
         if let Some(doc) = view.document(&key) {
@@ -1074,6 +1744,7 @@ mod tests {
             },
             cache: DatasetCache::default(),
             stores: store_cache(),
+            aggregates: None,
         }
     }
 
