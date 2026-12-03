@@ -1,0 +1,42 @@
+# zarr-gateway on the host with the data, for the demo page on another host.
+#
+#   mkdir -p ~/.config/zarr-gateway
+#   cp demo.toml ~/.config/zarr-gateway/demo.toml
+#   chmod 600 ~/.config/zarr-gateway/demo.toml    # required: it holds the token
+#
+# Then start it with zarr-gateway@.service. The token below goes into the
+# demo host's env file too (zarr-gateway-demo.env); nobody else needs it.
+
+# Reachable from the demo host. The token protects everything outside the
+# public prefixes; let a firewall keep the port to the demo host if you can.
+bind = "0.0.0.0:8321"
+
+# openssl rand -hex 32
+token = "replace-with-a-long-random-token"
+
+# The gateway runs as your account: anyone who can open the demo page can get
+# a link to any file under these directories that your account can read.
+# Point them at data meant for the audience.
+dirs = [
+    "/work/<project>/demo-data",
+]
+
+# Files under these prefixes get plain URLs that need neither token nor link.
+public = [
+    # "/work/<project>/demo-data/shared",
+]
+
+# The demo page's address. The page does not need this; it is for
+# `zarr-gateway link`, which otherwise prints links with the address above.
+public_url = "http://demo.example.org:8080"
+
+[links]
+allow_public = true
+default_expiry = 1
+max_expiry = 7
+# Next to this file, created on first start. Delete it to invalidate every
+# link handed out so far.
+key_file = "demo.key"
+
+[encoding]
+python = "lz4"

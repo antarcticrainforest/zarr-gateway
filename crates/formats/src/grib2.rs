@@ -415,6 +415,85 @@ fn scan_message(
     Ok(())
 }
 
+/// Decode the values of the first field of one GRIB2 message held in memory,
+/// as kerchunk references hand them over. Points the bitmap masks are NaN.
+pub fn decode_message(msg: &[u8]) -> Result<Vec<f32>> {
+    if msg.len() < 16 || &msg[..4] != b"GRIB" {
+        return Err(Error::corrupt("not a GRIB message"));
+    }
+    if msg[7] != 2 {
+        return Err(Error::unsupported(format!(
+            "GRIB edition {} (only GRIB2 is decoded)",
+            msg[7]
+        )));
+    }
+    let total = u64::from_be_bytes(msg[8..16].try_into().unwrap());
+    let end = msg.len().min(usize::try_from(total).unwrap_or(usize::MAX));
+    let mut p = 16;
+    let mut points: Option<usize> = None;
+    let mut sec5: Option<&[u8]> = None;
+    let mut sec6: Option<&[u8]> = None;
+    let mut last_bitmap: Option<&[u8]> = None;
+    while p + 5 <= end {
+        if &msg[p..p + 4] == b"7777" {
+            break;
+        }
+        let len = be_u32(&msg[p..p + 4]) as usize;
+        let num = msg[p + 4];
+        if len < 5 || p + len > end {
+            return Err(Error::corrupt(format!(
+                "section {num} has bad length {len}"
+            )));
+        }
+        let section = &msg[p..p + len];
+        match num {
+            3 => {
+                need(section, 14, "section 3")?;
+                points = Some(be_u32(&section[6..10]) as usize);
+            }
+            5 => sec5 = Some(section),
+            6 => {
+                need(section, 6, "section 6")?;
+                sec6 = Some(match section[5] {
+                    0 => {
+                        last_bitmap = Some(section);
+                        section
+                    }
+                    254 => last_bitmap.ok_or_else(|| {
+                        Error::corrupt("bitmap refers to a previous bitmap that does not exist")
+                    })?,
+                    255 => section,
+                    other => {
+                        return Err(Error::unsupported(format!("bitmap indicator {other}")));
+                    }
+                });
+            }
+            7 => {
+                let points = points.ok_or_else(|| Error::corrupt("missing section 3"))?;
+                let s5 = sec5.ok_or_else(|| Error::corrupt("missing section 5"))?;
+                let s6 = sec6.ok_or_else(|| Error::corrupt("missing section 6"))?;
+                let decoder =
+                    Grib2SubmessageDecoder::new(points, s5.to_vec(), s6.to_vec(), section.to_vec())
+                        .map_err(|e| Error::other(format!("GRIB decode: {e}")))?;
+                let values: Vec<f32> = decoder
+                    .dispatch()
+                    .map_err(|e| Error::other(format!("GRIB decode: {e}")))?
+                    .collect();
+                if values.len() != points {
+                    return Err(Error::corrupt(format!(
+                        "decoded {} values, expected {points}",
+                        values.len()
+                    )));
+                }
+                return Ok(values);
+            }
+            _ => {}
+        }
+        p += len;
+    }
+    Err(Error::corrupt("GRIB message without a data section"))
+}
+
 // ---------------------------------------------------------------------------
 // Grids and coordinates
 

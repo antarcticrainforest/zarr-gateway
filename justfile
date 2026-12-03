@@ -106,7 +106,7 @@ openapi file="openapi.json":
 # Zarr URL of the file at PATH on a running `just serve` / `just dev` (PROFILE: python or browser)
 [group('run')]
 url path profile="python":
-    @{{python}} -c 'import os, sys, urllib.parse as u; p = os.path.abspath(sys.argv[4]); h, _, n = p.rpartition("/"); s, d, e = n.rpartition("."); n = s if d and s and e.lower() in "nc nc4 netcdf cdf h5 hdf5 he5 hdf grib2 grb2 grib grb".split() else n; print(f"http://{sys.argv[1]}/z/{sys.argv[2]}/{sys.argv[3]}" + u.quote(f"{h}/{n}.zarr"))' {{bind}} {{token}} {{profile}} {{quote(path)}}
+    @{{python}} -c 'import os, sys, urllib.parse as u; p = os.path.abspath(sys.argv[4]); h, _, n = p.rpartition("/"); s, d, e = n.rpartition("."); n = s if d and s and e.lower() in "nc nc4 netcdf cdf h5 hdf5 he5 hdf grib2 grb2 grib grb json parq parquet".split() else n; print(f"http://{sys.argv[1]}/z/{sys.argv[2]}/{sys.argv[3]}" + u.quote(f"{h}/{n}.zarr"))' {{bind}} {{token}} {{profile}} {{quote(path)}}
 
 # Rust unit tests (extra ARGS go to cargo test)
 [group('test')]

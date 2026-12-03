@@ -11,6 +11,10 @@ pub enum Error {
     /// The file is malformed or inconsistent.
     #[error("corrupt or unexpected data: {0}")]
     Corrupt(String),
+    /// The data lies where the gateway may not read, e.g. a reference to a
+    /// file outside the served directories.
+    #[error("forbidden: {0}")]
+    Forbidden(String),
     /// Anything coming from a third-party library.
     #[error("{0}")]
     Other(String),
@@ -27,6 +31,21 @@ impl Error {
 
     pub fn other(msg: impl fmt::Display) -> Self {
         Error::Other(msg.to_string())
+    }
+
+    pub fn forbidden(msg: impl fmt::Display) -> Self {
+        Error::Forbidden(msg.to_string())
+    }
+
+    /// A copy of an error that is shared (e.g. by a cache), keeping its kind.
+    pub fn duplicate(&self) -> Self {
+        match self {
+            Error::Io(e) => Error::Io(std::io::Error::new(e.kind(), e.to_string())),
+            Error::Unsupported(m) => Error::Unsupported(m.clone()),
+            Error::Corrupt(m) => Error::Corrupt(m.clone()),
+            Error::Forbidden(m) => Error::Forbidden(m.clone()),
+            Error::Other(m) => Error::Other(m.clone()),
+        }
     }
 }
 

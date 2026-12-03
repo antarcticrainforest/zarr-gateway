@@ -1,0 +1,40 @@
+# The demo page on a host people can reach, in front of a gateway that runs
+# elsewhere (zarr-gateway@.service). Runs demo/run.sh --upstream: nginx, the
+# page and gridlook, nothing else. Needs nginx and curl, the repository (or
+# just its demo/ folder) in /opt/zarr-gateway, and a user to run as:
+#
+#   useradd --system --no-create-home zarrdemo
+#   cp zarr-gateway-demo.service /etc/systemd/system/
+#   install -m 600 zarr-gateway-demo.env /etc/zarr-gateway-demo.env   # then edit
+#   systemctl daemon-reload
+#   systemctl enable --now zarr-gateway-demo
+#
+# The first start downloads gridlook and the metadata view from PyPI and npm
+# into /var/lib/zarr-gateway-demo, so it needs outbound https once.
+
+[Unit]
+Description=zarr-gateway demo page, in front of a gateway on another host
+Documentation=https://github.com/antarcticrainforest/zarr-gateway/blob/main/demo/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=zarrdemo
+# Defaults; the env file overrides them.
+Environment=LISTEN=0.0.0.0:8080 PUBLIC_URL= SHORTCUTS=
+EnvironmentFile=/etc/zarr-gateway-demo.env
+Environment=ZG_DEMO_RUN=/var/lib/zarr-gateway-demo
+StateDirectory=zarr-gateway-demo
+StateDirectoryMode=0700
+# $SHORTCUTS without braces: split into one argument per directory.
+ExecStart=/opt/zarr-gateway/demo/run.sh --upstream ${GATEWAY} --listen ${LISTEN} --public-url ${PUBLIC_URL} -- $SHORTCUTS
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

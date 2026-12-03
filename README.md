@@ -1,7 +1,8 @@
 # zarr-gateway
 
 Serve netCDF, HDF5 and GRIB files as Zarr, on demand, without converting
-them and without precomputed reference files.
+them and without precomputed reference files. Existing kerchunk references
+(JSON or Parquet) are served the same way.
 
 A Zarr client (xarray, zarr-python, gridlook, …) asks for metadata and
 chunks; the gateway answers by reading the original file: chunk bytes are
@@ -40,11 +41,12 @@ Milestone 1: the data path, in **local mode** (one user, one directory).
 | netCDF4 / HDF5 | chunked (deflate, shuffle, fletcher32), contiguous, compact layouts; root group; numeric and `char` types; unlimited dimensions; unwritten chunks | chunks passed through or transcoded |
 | netCDF3 | classic, 64-bit offset, CDF-5; record and fixed variables | raw byte ranges, split into chunks |
 | GRIB2 | product templates 4.0, 4.1, 4.8, 4.11; simple, complex, CCSDS, JPEG2000, PNG, run-length packing; bitmaps; regular lat/lon, regular and reduced Gaussian grids | decoded per message, with a decode cache |
+| kerchunk references | JSON (versions 0 and 1, templates, inline data) and Parquet directories; codecs zlib, LZ4, zstd, shuffle, and GRIB2 messages (`grib`, `gribscan.rawgrib`); local files only | chunks passed through or transcoded, GRIB decoded; see [kerchunk references](#kerchunk-references) |
 | Zarr v2 output | `.zmetadata`, `.zgroup`, `.zattrs`, `.zarray`, chunk keys | for both client profiles |
 
 Not yet: hardened multi-user mode (signed links, permission route, mTLS),
-multi-file datasets, curated manifests, netCDF4 groups and string variables,
-GRIB1, Zarr v3 output.
+aggregation of many files into one store, netCDF4 groups and string
+variables, GRIB1, Zarr v3 output.
 
 ## How it works
 
@@ -121,7 +123,8 @@ GET /docs                              the same, rendered (viewer loaded from js
 ```
 
 `NAME.zarr` stands for `NAME` with one of the known extensions (`.nc`,
-`.nc4`, `.h5`, `.hdf5`, `.grib2`, `.grib`, ...), or for `NAME` itself, so
+`.nc4`, `.h5`, `.hdf5`, `.grib2`, `.grib`, `.json`, `.parq`, ...), or for
+`NAME` itself, so
 files without an extension work too. If several of these exist, e.g.
 `tas.nc` and `tas.grib2`, the gateway answers 409 and the full file name is
 needed: `tas.nc.zarr`. The `.zarr` suffix marks where the file path ends and
@@ -131,6 +134,32 @@ because Zarr clients append keys to the base URL and lose query strings. Respons
 `Cache-Control: private`, answer `If-None-Match` with 304, and send CORS
 headers including the private-network preflight Chrome asks for when a
 public site such as gridlook talks to `127.0.0.1`.
+
+## kerchunk references
+
+Reference files are served like data files: `refs.json` as `refs.zarr`,
+and a Parquet reference directory `refs.parq/` (fsspec's layout, as
+`kerchunk.df.refs_to_dataframe` writes it) as `refs.zarr` too. The gateway
+recognises them by content, so any name works.
+
+- Chunks in zlib, LZ4, zstd or with a byte shuffle, and uncompressed ones,
+  are handled like netCDF chunks: passed through for `python`, transcoded
+  for `browser`. GRIB2 messages behind kerchunk's `grib` codec or
+  gribscan's `gribscan.rawgrib` are decoded, as GRIB files are.
+- Arrays in any other codec (Blosc, `fixedscaleoffset`, ...) are left out;
+  `zarr-gateway inspect refs.json` says which and why.
+- Parquet references are read one `refs.N.parq` at a time, when a chunk
+  needs them, and kept in a cache of 256 MiB, so stores with millions of
+  chunks open quickly.
+- References may point to local files only: absolute paths, `file://`
+  URLs, or paths relative to the reference file. `s3://`, `http://` and
+  other remote URLs are refused, as are kerchunk's `gen` entries and nested
+  groups (left out with a warning).
+- **Referenced files must lie under a served directory**, otherwise the
+  chunk is refused with 403. For a reference store under a public prefix,
+  they must lie under a public prefix. Without this rule, anyone who can
+  put a reference file into a served directory could read any file the
+  gateway's account can, including its token and link key.
 
 ## Config file
 
@@ -289,9 +318,8 @@ server time; `bench/make_bench_data.py` creates test files.
 1. ~~Local mode, netCDF3/netCDF4/GRIB2, Zarr v2~~ (this release)
 2. Hardened mode: root on a node with the data, permission and link-signing
    route behind mTLS, signed descriptors, JWT for private links
-3. Multi-file datasets (concatenation, assembled chunks)
-4. Curated manifests (Icechunk, kerchunk JSON/Parquet) with trusted and
-   untrusted trust levels
+3. ~~kerchunk references, JSON and Parquet~~
+4. Aggregation: many files merged into one store, by time and by variable
 5. Access events for tiering systems; staging of offline files
 6. Zarr v3 output
 

@@ -1,0 +1,28 @@
+# zarr-gateway as a user service on the host with the data, e.g. a Levante
+# node. The instance name picks the config: zarr-gateway@demo reads
+# ~/.config/zarr-gateway/demo.toml, which sets the port, the directories
+# and the token (see demo.toml next to this file).
+#
+#   cp zarr-gateway@.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now zarr-gateway@demo
+#   journalctl --user -u zarr-gateway@demo
+#
+# Kept to what systemd 239 (RHEL 8, Levante) supports in user units: no
+# Type=exec, and no sandboxing options that need user namespaces, which
+# would stop the unit from starting where those are disabled.
+
+[Unit]
+Description=zarr-gateway with ~/.config/zarr-gateway/%i.toml
+Documentation=https://github.com/antarcticrainforest/zarr-gateway
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/zarr-gateway serve --config %h/.config/zarr-gateway/%i.toml
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

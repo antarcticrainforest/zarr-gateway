@@ -43,6 +43,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use zarr_gateway_core::Profile;
 use zarr_gateway_core::zarr_v2::encode_chunk;
+use zarr_gateway_formats::Allow;
 
 pub use cache::DatasetCache;
 use links::{Claims, Expiry, LinkKey};
@@ -217,6 +218,7 @@ fn normalize(path: &Path) -> PathBuf {
 /// File extensions a `NAME.zarr` store name may stand for.
 pub const DATA_EXTENSIONS: &[&str] = &[
     "nc", "nc4", "netcdf", "cdf", "h5", "hdf5", "he5", "hdf", "grib2", "grb2", "grib", "grb",
+    "json", "parq", "parquet",
 ];
 
 /// The name of a file's Zarr store: its name with a known extension
@@ -247,9 +249,15 @@ fn find_store_file(dir: &Path, stem: &str) -> Found {
         .chain(DATA_EXTENSIONS.iter().map(|ext| format!("{stem}.{ext}")));
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     for name in names {
-        // A cheap stat first; most candidates do not exist.
+        // A cheap stat first; most candidates do not exist. Directories
+        // count only as Parquet references.
         let candidate = dir.join(&name);
-        if !std::fs::metadata(&candidate).is_ok_and(|m| m.is_file()) {
+        let Ok(meta) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        if !(meta.is_file()
+            || (meta.is_dir() && zarr_gateway_formats::kerchunk::is_parquet_store(&candidate)))
+        {
             continue;
         }
         let Ok(full) = candidate.canonicalize() else {
@@ -293,6 +301,45 @@ fn store_cache() -> moka::sync::Cache<String, Found> {
         .build()
 }
 
+/// Which files kerchunk references may read: files under the served
+/// directories, and for a reference store under a public prefix only files
+/// under public prefixes. Otherwise a reference file in a public directory
+/// could publish anything else the gateway serves, or anything its account
+/// can read, such as its own configuration.
+fn reference_rule(
+    roots: &[Root],
+    public: &[Root],
+) -> impl Fn(&Path) -> Allow + Send + Sync + use<> {
+    let served: Vec<PathBuf> = roots.iter().map(|r| r.canonical.clone()).collect();
+    let open: Vec<PathBuf> = public.iter().map(|r| r.canonical.clone()).collect();
+    move |store: &Path| {
+        let (dirs, what) = if open.iter().any(|p| store.starts_with(p)) {
+            (open.clone(), "public directories")
+        } else {
+            (served.clone(), "served directories")
+        };
+        Allow::new(move |path: &Path| {
+            let full = path.canonicalize()?;
+            if dirs.iter().any(|d| full.starts_with(d)) {
+                Ok(full)
+            } else {
+                Err(zarr_gateway_core::Error::forbidden(format!(
+                    "reference to {}, which is outside the {what}",
+                    path.display()
+                )))
+            }
+        })
+    }
+}
+
+/// The status for an error describing or reading a dataset.
+fn dataset_status(e: &zarr_gateway_core::Error, otherwise: StatusCode) -> StatusCode {
+    match e {
+        zarr_gateway_core::Error::Forbidden(_) => StatusCode::FORBIDDEN,
+        _ => otherwise,
+    }
+}
+
 /// Build the router for `config`.
 pub fn router(config: Config) -> anyhow::Result<Router> {
     anyhow::ensure!(!config.roots.is_empty(), "no directory to serve");
@@ -318,6 +365,7 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         (true, Some(key)) => Some(LinkKey::new(key).map_err(anyhow::Error::msg)?),
         _ => None,
     };
+    let rule = reference_rule(&roots, &public);
     let state = Arc::new(AppState {
         roots,
         public,
@@ -327,7 +375,7 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
             default_expiry: config.links.default_expiry,
             max_expiry: config.links.max_expiry,
         },
-        cache: DatasetCache::new(config.encoding),
+        cache: DatasetCache::new(config.encoding).with_allow(rule),
         stores: store_cache(),
     });
     let cors = CorsLayer::new()
@@ -489,7 +537,7 @@ impl AppState {
         let full = path
             .canonicalize()
             .ok()
-            .filter(|f| f.is_file())
+            .filter(|f| zarr_gateway_formats::is_store_path(f))
             .ok_or((StatusCode::NOT_FOUND, "no such file".to_string()))?;
         if !self.roots.iter().any(|r| full.starts_with(&r.canonical)) {
             return Err((
@@ -577,7 +625,7 @@ under a public prefix"),
 (shuffle, big-endian kept). `browser`: little-endian and zlib only, for gridlook and zarr.js."),
         ("path" = String, Path, example = "work/bb1234/run1/tas.zarr/.zmetadata",
          description = "The file's absolute path without the leading slash, with its extension \
-(`.nc`, `.grib2`, `.h5`, ...) replaced by `.zarr`, then \
+(`.nc`, `.grib2`, `.h5`, ...; `.json` or `.parq` for kerchunk references) replaced by `.zarr`, then \
 optionally `/` and a Zarr v2 key: `.zmetadata`, `.zgroup`, `.zattrs`, `{array}/.zarray`, \
 `{array}/.zattrs` or a chunk `{array}/{i}.{j}...`. Without a key, `.zmetadata` is returned. \
 This parameter spans several path segments."),
@@ -598,12 +646,14 @@ prefix; 60 s for metadata, 600 s for chunks"),
         (status = 401, description = "Missing or wrong token. Files under a public prefix need \
 none; without the token, every other failure is reported as 401."),
         (status = 403, description = "The path is not under a served directory. Also returned \
-when such a file does not exist, so files outside cannot be probed."),
+when such a file does not exist, so files outside cannot be probed, and for a chunk of \
+kerchunk references that point outside the served directories."),
         (status = 404, description = "No such file, profile or key, or no `.zarr` in the path. \
 For a chunk: never written, which Zarr clients read as the fill value."),
         (status = 409, description = "`NAME.zarr` matches several files (e.g. `tas.nc` and \
 `tas.grib2`); use the full file name, `tas.nc.zarr`"),
-        (status = 422, description = "Not a netCDF, HDF5 or GRIB file, or it cannot be parsed"),
+        (status = 422, description = "Not a netCDF, HDF5 or GRIB file nor kerchunk references, \
+or it cannot be parsed"),
         (status = 500, description = "Reading or decoding the chunk failed"),
     )
 )]
@@ -758,7 +808,8 @@ struct LinkResponse {
         (status = 401, description = "Missing or wrong token"),
         (status = 403, description = "Links are disabled, or the path is not under a served directory"),
         (status = 404, description = "No such file"),
-        (status = 422, description = "Not a netCDF, HDF5 or GRIB file, or it cannot be parsed"),
+        (status = 422, description = "Not a netCDF, HDF5 or GRIB file nor kerchunk references, \
+or it cannot be parsed"),
     )
 )]
 async fn create_link(
@@ -796,7 +847,12 @@ async fn create_link(
     let file2 = file.clone();
     match tokio::task::spawn_blocking(move || state2.cache.get(&file2).map(|_| ())).await {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => return error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        Ok(Err(e)) => {
+            return error(
+                dataset_status(&e, StatusCode::UNPROCESSABLE_ENTITY),
+                e.to_string(),
+            );
+        }
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
     let claims = Claims::new(&file, links::now(), expiry);
@@ -871,10 +927,12 @@ async fn serve_key(
     };
     let state2 = state.clone();
     let result = tokio::task::spawn_blocking(move || -> Lookup {
-        let loaded = state2
-            .cache
-            .get(&path)
-            .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+        let loaded = state2.cache.get(&path).map_err(|e| {
+            (
+                dataset_status(&e, StatusCode::UNPROCESSABLE_ENTITY),
+                e.to_string(),
+            )
+        })?;
         let view = loaded.view(profile);
         let etag = format!("\"{}-{}-{}\"", loaded.identity.tag(), profile, key);
         if let Some(doc) = view.document(&key) {
@@ -906,7 +964,7 @@ async fn serve_key(
             })),
             Ok(None) => Ok(None),
             Err(e) => Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
+                dataset_status(&e, StatusCode::INTERNAL_SERVER_ERROR),
                 format!("{array_name}/{chunk_key}: {e}"),
             )),
         }

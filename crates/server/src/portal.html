@@ -66,8 +66,9 @@
   // A file is addressed by its absolute path with a known extension replaced
   // by ".zarr" (tas.nc -> tas.zarr); "full" keeps the name (tas.nc.zarr), for
   // when the short form matches several files.
-  const extensions = ["nc", "nc4", "netcdf", "cdf", "h5", "hdf5", "he5", "hdf", "grib2", "grb2", "grib", "grb"];
+  const extensions = ["nc", "nc4", "netcdf", "cdf", "h5", "hdf5", "he5", "hdf", "grib2", "grb2", "grib", "grb", "json", "parq", "parquet"];
   const storePath = (path, full) => {
+    path = path.replace(/(.)\/+$/, "$1");
     const m = path.match(/^(.*\/[^/]+)\.([^./]+)$/);
     return (!full && m && extensions.includes(m[2].toLowerCase()) ? m[1] : path) + ".zarr";
   };

@@ -21,7 +21,7 @@ const shared = (path) => `${base}/${path.replace(/^\/+/, "")}`;
 // A file is addressed by its absolute path with a known extension replaced
 // by ".zarr" (tas.nc -> tas.zarr); with `full`, the name is kept
 // (tas.nc.zarr), for when the short form matches several files.
-const EXTENSIONS = ["nc", "nc4", "netcdf", "cdf", "h5", "hdf5", "he5", "hdf", "grib2", "grb2", "grib", "grb"];
+const EXTENSIONS = ["nc", "nc4", "netcdf", "cdf", "h5", "hdf5", "he5", "hdf", "grib2", "grb2", "grib", "grb", "json", "parq", "parquet"];
 const storePath = (path, full) => {
   const m = path.match(/^(.*\/[^/]+)\.([^./]+)$/);
   return (!full && m && EXTENSIONS.includes(m[2].toLowerCase()) ? m[1] : path) + ".zarr";
@@ -147,7 +147,7 @@ $("visualise").addEventListener("click", openGlobe);
 
 let current = 0;
 async function open(path) {
-  path = path.trim();
+  path = path.trim().replace(/(.)\/+$/, "$1");
   const ticket = ++current;
   $("result").hidden = true;
   if (!path) return status("");

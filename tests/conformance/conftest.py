@@ -41,7 +41,8 @@ def fixture_dir(tmp_path_factory) -> Path:
     return out
 
 
-EXTENSIONS = {"nc", "nc4", "netcdf", "cdf", "h5", "hdf5", "he5", "hdf", "grib2", "grb2", "grib", "grb"}
+EXTENSIONS = {"nc", "nc4", "netcdf", "cdf", "h5", "hdf5", "he5", "hdf", "grib2", "grb2", "grib", "grb",
+              "json", "parq", "parquet"}
 
 
 def store_path(path: str) -> str:

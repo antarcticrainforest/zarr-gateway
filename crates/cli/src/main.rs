@@ -368,7 +368,11 @@ fn link(
         let full = file
             .canonicalize()
             .with_context(|| format!("cannot open {}", file.display()))?;
-        anyhow::ensure!(full.is_file(), "{} is not a file", file.display());
+        anyhow::ensure!(
+            zarr_gateway_formats::is_store_path(&full),
+            "{} is not a file",
+            file.display()
+        );
         anyhow::ensure!(
             roots.iter().any(|r| full.starts_with(&r.canonical)),
             "{} is not under a directory in `dirs` of {}",

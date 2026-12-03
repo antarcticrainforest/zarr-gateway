@@ -8,3 +8,5 @@ aiohttp
 requests
 pytest
 eccodes
+kerchunk
+fastparquet
