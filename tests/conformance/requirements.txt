@@ -1,5 +1,6 @@
 numpy
 xarray
+dask
 netCDF4
 h5py
 zarr>=3
