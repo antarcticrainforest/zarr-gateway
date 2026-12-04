@@ -252,7 +252,9 @@ async function open(path) {
 // Several files: added one by one (or pasted several lines at once), shown
 // as a list, joined on request.
 
-const isPattern = (line) => /[*?[]/.test(line);
+// Patterns have wildcards or braces; a leading "!" excludes what one matches.
+const isExclusion = (line) => line.startsWith("!");
+const isPattern = (line) => /[*?[{]/.test(line) || isExclusion(line);
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 let items = [];
@@ -269,11 +271,12 @@ function remember(path) {
 }
 
 function renderItems() {
-  const patterns = items.filter(isPattern).length;
-  const files = items.length - patterns;
-  $("join-count").textContent = `To join: ${[files && plural(files, "file"), patterns && plural(patterns, "pattern")]
-    .filter(Boolean)
-    .join(" and ")}`;
+  const exclusions = items.filter(isExclusion).length;
+  const patterns = items.filter(isPattern).length - exclusions;
+  const files = items.length - patterns - exclusions;
+  const joined = [files && plural(files, "file"), patterns && plural(patterns, "pattern")].filter(Boolean).join(" and ");
+  $("join-count").textContent =
+    `To join: ${joined || "nothing yet"}` + (exclusions ? `, minus ${plural(exclusions, "exclusion")}` : "");
   $("join-list").replaceChildren(
     ...items.map((item) => {
       const row = document.createElement("li");
@@ -289,7 +292,8 @@ function renderItems() {
         remember();
       });
       row.append(Object.assign(document.createElement("code"), { textContent: item }));
-      if (isPattern(item)) row.append(Object.assign(document.createElement("small"), { textContent: "pattern" }));
+      const kind = isExclusion(item) ? "excluded" : isPattern(item) ? "pattern" : "";
+      if (kind) row.append(Object.assign(document.createElement("small"), { textContent: kind }));
       row.append(remove);
       return row;
     }),

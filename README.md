@@ -190,8 +190,14 @@ are all public need no token (`/a/-/...`).
 
 - **Requests** name `files`, `patterns` or both, and optionally
   `concat_dim` (default `time`). Patterns work as in a shell, one directory
-  level per `*`, `?` or `[...]`; `**` is refused, and matching starts in a
-  served directory. The answer comes at once (`201`, `Location` is the
+  level per `*`, `?` or `[...]`; `{tas,pr}` expands to one pattern per
+  alternative; `**` is refused, and matching starts in a served directory.
+  A pattern starting with `!` leaves out what it matches, from the files
+  and all other patterns, in any order: every variable but `clh` is
+  `.../day/*/v20221231/*.nc` with `!.../day/clh/*/*.nc`. A pattern that
+  matches nothing, or an exclusion that excludes nothing, is refused
+  (`400`), naming it; one written as a regular expression (`^clh`,
+  `(tas|pr)`) gets a hint. The answer comes at once (`201`, `Location` is the
   status URL); the files are read in the background. The same files always
   give the same id: asking again returns the stored aggregate, or builds it
   anew if a file changed.

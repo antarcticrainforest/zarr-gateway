@@ -29,6 +29,7 @@
 pub mod aggregates;
 mod cache;
 pub mod links;
+mod patterns;
 mod portal;
 
 use std::net::SocketAddr;
@@ -1088,9 +1089,12 @@ struct AggregateRequest {
     files: Vec<String>,
     /// Absolute patterns, as in a shell: `*`, `?` and `[...]` match within
     /// one directory level (`**` is refused) and never names starting with
-    /// a dot. Matching starts in a served directory.
+    /// a dot; `{a,b}` expands to one pattern per alternative. Matching
+    /// starts in a served directory. A pattern starting with `!` excludes
+    /// what it matches from all files and other patterns, in any order;
+    /// one that excludes nothing is refused, like one that matches nothing.
     #[serde(default)]
-    #[schema(example = json!(["/work/bb1234/run1/*/tas_*.nc"]))]
+    #[schema(example = json!(["/work/bb1234/run1/{tas,pr}/*_202[0-4]*.nc", "!/work/bb1234/run1/pr/*_2022*.nc"]))]
     patterns: Vec<String>,
     /// The dimension to join along.
     #[serde(default = "default_concat_dim")]
@@ -1103,7 +1107,7 @@ fn default_concat_dim() -> String {
 }
 
 /// Why a file or pattern was refused or cannot be joined.
-#[derive(Serialize, utoipa::ToSchema)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 struct FileProblem {
     /// The file or pattern; absent for problems of no single file.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1218,17 +1222,31 @@ impl AppState {
     /// The files a request names, sorted and canonical. Files must be data
     /// files under the served directories; patterns are matched from a
     /// served directory, and what they match outside one is skipped.
+    /// Braces expand to several patterns, and an entry starting with `!`
+    /// removes the files it matches from all the others, whatever the order.
     fn expand(
         &self,
         files: &[String],
         patterns: &[String],
         max: usize,
     ) -> Result<Vec<PathBuf>, Rejection> {
-        let mut found = std::collections::BTreeSet::new();
+        let excluded = |s: &&String| s.starts_with('!');
+        let (excludes, files): (Vec<&String>, Vec<&String>) = files.iter().partition(excluded);
+        let (more, patterns): (Vec<&String>, Vec<&String>) = patterns.iter().partition(excluded);
+        // Each file found, canonical, with the paths it was found under: an
+        // exclusion may be written either way.
+        let mut found: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
         let (mut forbidden, mut missing) = (Vec::new(), Vec::new());
         let problem = |file: &str, reason: &str| FileProblem {
             file: Some(file.to_string()),
             reason: reason.to_string(),
+        };
+        let nothing = |pattern: &str, what: &str| {
+            if patterns::looks_like_regex(pattern) {
+                format!("{what}; {}", patterns::SYNTAX)
+            } else {
+                what.to_string()
+            }
         };
         let too_many = || {
             (
@@ -1239,11 +1257,20 @@ impl AppState {
                 Vec::new(),
             )
         };
+        // Patterns may match more than `max` before exclusions take some away.
+        let most_walked = max.saturating_mul(10);
+        let well_formed = |pattern: &str| {
+            let path = Path::new(pattern);
+            path.is_absolute()
+                && !pattern.contains("**")
+                && !path
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        };
+        let malformed = "patterns must be absolute, without `..` or `**`";
         for file in files {
             match self.check_file(Path::new(file)) {
-                Ok(full) => {
-                    found.insert(full);
-                }
+                Ok(full) => found.entry(full).or_default().push(PathBuf::from(file)),
                 Err((StatusCode::FORBIDDEN, msg)) => forbidden.push(problem(file, &msg)),
                 Err((_, msg)) => missing.push(problem(file, &msg)),
             }
@@ -1255,48 +1282,120 @@ impl AppState {
         };
         let magic = |c: &Component| c.as_os_str().to_string_lossy().contains(['*', '?', '[']);
         for pattern in patterns {
-            let path = Path::new(pattern);
-            if !path.is_absolute()
-                || pattern.contains("**")
-                || path
-                    .components()
-                    .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-            {
-                missing.push(problem(
-                    pattern,
-                    "patterns must be absolute, without `..` or `**`",
-                ));
-                continue;
-            }
-            // Matching reads the directories from the first wildcard on, so
-            // the part before it must be served.
-            let fixed: PathBuf = path.components().take_while(|c| !magic(c)).collect();
-            let served = |p: &Path| self.roots.iter().any(|r| p.starts_with(&r.canonical));
-            if !self.lexically_inside(&fixed)
-                || fixed.canonicalize().is_ok_and(|full| !served(&full))
-            {
-                forbidden.push(problem(pattern, "path is not under a served directory"));
-                continue;
-            }
-            let entries = match glob::glob_with(pattern, options) {
-                Ok(entries) => entries,
+            let alternatives = match patterns::expand_braces(pattern) {
+                Ok(alternatives) => alternatives,
                 Err(e) => {
-                    missing.push(problem(pattern, &format!("bad pattern: {}", e.msg)));
+                    missing.push(problem(pattern, &format!("bad pattern: {e}")));
                     continue;
                 }
             };
-            let mut matched = 0usize;
-            for entry in entries.flatten() {
-                if let Ok(full) = self.check_file(&entry) {
-                    matched += 1;
-                    found.insert(full);
-                    if found.len() > max {
-                        return Err(too_many());
+            for alternative in &alternatives {
+                // Problems name the alternative, so it is clear which one.
+                let path = Path::new(alternative);
+                if !well_formed(alternative) {
+                    missing.push(problem(alternative, malformed));
+                    continue;
+                }
+                // Matching reads the directories from the first wildcard on, so
+                // the part before it must be served.
+                let fixed: PathBuf = path.components().take_while(|c| !magic(c)).collect();
+                let served = |p: &Path| self.roots.iter().any(|r| p.starts_with(&r.canonical));
+                if !self.lexically_inside(&fixed)
+                    || fixed.canonicalize().is_ok_and(|full| !served(&full))
+                {
+                    forbidden.push(problem(alternative, "path is not under a served directory"));
+                    continue;
+                }
+                let entries = match glob::glob_with(alternative, options) {
+                    Ok(entries) => entries,
+                    Err(e) => {
+                        missing.push(problem(alternative, &format!("bad pattern: {}", e.msg)));
+                        continue;
+                    }
+                };
+                let mut matched = 0usize;
+                for entry in entries.flatten() {
+                    if let Ok(full) = self.check_file(&entry) {
+                        matched += 1;
+                        found.entry(full).or_default().push(entry);
+                        if found.len() > most_walked {
+                            return Err((
+                                StatusCode::PAYLOAD_TOO_LARGE,
+                                format!(
+                                    "the patterns match more than {most_walked} files before \
+                                     exclusions (10 times aggregates.max_files)"
+                                ),
+                                Vec::new(),
+                            ));
+                        }
                     }
                 }
+                if matched == 0 {
+                    missing.push(problem(
+                        alternative,
+                        &nothing(pattern, "no data files match"),
+                    ));
+                }
             }
-            if matched == 0 {
-                missing.push(problem(pattern, "no data files match"));
+        }
+        // Exclusions take away from everything found, each judged against
+        // all of it, so their order does not matter.
+        let mut dropped = std::collections::BTreeSet::new();
+        for exclude in excludes.into_iter().chain(more) {
+            let body = &exclude[1..];
+            let alternatives = match patterns::expand_braces(body) {
+                Ok(alternatives) => alternatives,
+                Err(e) => {
+                    missing.push(problem(exclude, &format!("bad pattern: {e}")));
+                    continue;
+                }
+            };
+            for alternative in alternatives {
+                let shown = format!("!{alternative}");
+                if !well_formed(&alternative) {
+                    missing.push(problem(&shown, malformed));
+                    continue;
+                }
+                // As written, and with its fixed start resolved, so that an
+                // exclusion through a symlink still finds the real files.
+                let mut forms = vec![alternative.clone()];
+                let path = Path::new(&alternative);
+                let fixed: PathBuf = path.components().take_while(|c| !magic(c)).collect();
+                if let Ok(real) = fixed.canonicalize()
+                    && real != fixed
+                {
+                    let real = glob::Pattern::escape(&real.to_string_lossy());
+                    let rest: PathBuf =
+                        path.components().skip(fixed.components().count()).collect();
+                    forms.push(if rest.as_os_str().is_empty() {
+                        real
+                    } else {
+                        Path::new(&real).join(rest).to_string_lossy().into_owned()
+                    });
+                }
+                let compiled: Result<Vec<glob::Pattern>, _> =
+                    forms.iter().map(|f| glob::Pattern::new(f)).collect();
+                let compiled = match compiled {
+                    Ok(compiled) => compiled,
+                    Err(e) => {
+                        missing.push(problem(&shown, &format!("bad pattern: {}", e.msg)));
+                        continue;
+                    }
+                };
+                let hits = |(full, spellings): &(&PathBuf, &Vec<PathBuf>)| {
+                    compiled.iter().any(|p| {
+                        p.matches_path_with(full, options)
+                            || spellings.iter().any(|s| p.matches_path_with(s, options))
+                    })
+                };
+                let mut any = false;
+                for (full, _) in found.iter().filter(hits) {
+                    any = true;
+                    dropped.insert(full.clone());
+                }
+                if !any {
+                    missing.push(problem(&shown, &nothing(body, "excludes no file")));
+                }
             }
         }
         if !forbidden.is_empty() {
@@ -1307,7 +1406,20 @@ impl AppState {
             ));
         }
         if !missing.is_empty() {
-            return Err((StatusCode::BAD_REQUEST, "missing files".into(), missing));
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "missing files, or patterns that match nothing".into(),
+                missing,
+            ));
+        }
+        let excluded_some = !dropped.is_empty();
+        found.retain(|full, _| !dropped.contains(full));
+        if found.is_empty() && excluded_some {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "the exclusions (`!`) leave no file".into(),
+                Vec::new(),
+            ));
         }
         if found.len() > max {
             return Err(too_many());
@@ -1319,7 +1431,7 @@ impl AppState {
                 Vec::new(),
             ));
         }
-        Ok(found.into_iter().collect())
+        Ok(found.into_keys().collect())
     }
 }
 
@@ -1832,6 +1944,118 @@ mod tests {
             stores: store_cache(),
             aggregates: None,
         }
+    }
+
+    /// A CMOR-like tree: day/{clh,cll,clt}/v1/*.nc, and `link` to day.
+    fn cmor_tree() -> (tempfile::TempDir, AppState, String) {
+        let dir = tempfile::tempdir().unwrap();
+        for (var, years) in [("clh", 2), ("cll", 1), ("clt", 1)] {
+            let d = dir.path().join("day").join(var).join("v1");
+            std::fs::create_dir_all(&d).unwrap();
+            for y in 0..years {
+                std::fs::write(d.join(format!("{var}_{}.nc", 2020 + y)), b"").unwrap();
+            }
+        }
+        std::os::unix::fs::symlink(dir.path().join("day"), dir.path().join("link")).unwrap();
+        let root = dir.path().canonicalize().unwrap().display().to_string();
+        let state = state(&[dir.path()], Some("t"));
+        (dir, state, root)
+    }
+
+    fn names(found: &[PathBuf]) -> Vec<String> {
+        found
+            .iter()
+            .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn patterns_with_braces_and_exclusions() {
+        let (_dir, state, root) = cmor_tree();
+        let expand = |files: &[String], patterns: &[String]| state.expand(files, patterns, 100);
+        let ok = |patterns: &[String]| names(&expand(&[], patterns).unwrap());
+        let refused = |files: &[String], patterns: &[String]| {
+            let (status, message, errors) = expand(files, patterns).unwrap_err();
+            let reasons: Vec<String> = errors
+                .iter()
+                .map(|e| format!("{}: {}", e.file.as_deref().unwrap_or(""), e.reason))
+                .collect();
+            (status, message, reasons.join("\n"))
+        };
+
+        // Braces.
+        assert_eq!(
+            ok(&[format!("{root}/day/{{cll,clt}}/v1/*.nc")]),
+            ["cll_2020.nc", "clt_2020.nc"]
+        );
+        // Everything but clh, with the exclusion before or after.
+        let all = format!("{root}/day/*/v1/*.nc");
+        let no_clh = format!("!{root}/day/clh/*/*.nc");
+        assert_eq!(
+            ok(&[all.clone(), no_clh.clone()]),
+            ["cll_2020.nc", "clt_2020.nc"]
+        );
+        assert_eq!(
+            ok(&[no_clh.clone(), all.clone()]),
+            ["cll_2020.nc", "clt_2020.nc"]
+        );
+        // One year of clh only, and exclusions with braces.
+        assert_eq!(
+            ok(&[all.clone(), format!("!{root}/day/clh/v1/clh_2021.nc")]),
+            ["clh_2020.nc", "cll_2020.nc", "clt_2020.nc"]
+        );
+        assert_eq!(
+            ok(&[all.clone(), format!("!{root}/day/{{clh,cll}}/*/*.nc")]),
+            ["clt_2020.nc"]
+        );
+        // Overlapping exclusions each exclude something.
+        assert_eq!(
+            ok(&[
+                all.clone(),
+                no_clh.clone(),
+                format!("!{root}/day/clh/v1/clh_2020.nc")
+            ]),
+            ["cll_2020.nc", "clt_2020.nc"]
+        );
+        // Through a symlink either way.
+        assert_eq!(
+            ok(&[all.clone(), format!("!{root}/link/clh/*/*.nc")]),
+            ["cll_2020.nc", "clt_2020.nc"]
+        );
+        assert_eq!(
+            ok(&[format!("{root}/link/*/v1/*.nc"), no_clh.clone()]),
+            ["cll_2020.nc", "clt_2020.nc"]
+        );
+        // An exclusion among the files.
+        let files = [
+            format!("{root}/day/cll/v1/cll_2020.nc"),
+            format!("{root}/day/clt/v1/clt_2020.nc"),
+            format!("!{root}/day/clt/*/*.nc"),
+        ];
+        assert_eq!(names(&expand(&files, &[]).unwrap()), ["cll_2020.nc"]);
+
+        // An exclusion that excludes nothing is refused, like a pattern
+        // that matches nothing.
+        let (status, _, why) = refused(&[], &[all.clone(), format!("!{root}/day/tas/*/*.nc")]);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(why.contains("/day/tas/*/*.nc: excludes no file"), "{why}");
+        let (_, message, _) = refused(&[], &[format!("{root}/day/clh/*/*.nc"), no_clh.clone()]);
+        assert!(message.contains("leave no file"), "{message}");
+        // A missing alternative is named.
+        let (_, _, why) = refused(&[], &[format!("{root}/day/{{clh,tas}}/v1/*.nc")]);
+        assert!(
+            why.contains("/day/tas/v1/*.nc: no data files match"),
+            "{why}"
+        );
+        assert!(!why.contains("/day/clh/"), "{why}");
+        // Regular expressions get a hint.
+        let (_, _, why) = refused(&[], &[format!("{root}/day/^clh/v1/*.nc")]);
+        assert!(why.contains("not regular expressions"), "{why}");
+        let (_, _, why) = refused(&[], &[format!("{root}/day/{{clh,tas/v1/*.nc")]);
+        assert!(why.contains("bad pattern: `{` at position"), "{why}");
+        // Exclusions are checked like patterns.
+        let (_, _, why) = refused(&[], &[all.clone(), "!day/clh/*.nc".to_string()]);
+        assert!(why.contains("must be absolute"), "{why}");
     }
 
     #[test]

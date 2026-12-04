@@ -176,6 +176,31 @@ def test_every_problem_is_listed(site):
     assert status == 404
 
 
+def test_braces_and_exclusions(site):
+    # hurs and tas are at 2 m, sfcWind at 10 m: leaving sfcWind out keeps
+    # one `height`, whichever way the files are chosen.
+    url, data, _ = site
+    levels = data / "levels"
+    minus = join(url, patterns=[f"{levels}/*/*.nc", f"!{levels}/sfcWind/*.nc"])
+    braces = join(url, patterns=[f"{levels}/{{hurs,tas}}/*.nc"])
+    assert minus["status"] == "ready", minus
+    assert braces["id"] == minus["id"]
+    assert set(minus["variables"]) == {"hurs", "tas", "height", "time_bnds"}
+    ds = xr.open_zarr(f"{url}/a/{TOKEN}/python/{minus['store']}", consolidated=True)
+    assert same(ds, reference(levels / "hurs", levels / "tas"))
+    # One year left out of one variable leaves a gap, named as such.
+    gap = join(url, patterns=[f"{levels}/*/*.nc", f"!{levels}/tas/tas_2023.nc"])
+    assert gap["status"] == "failed" and "tas" in gap["errors"][0]["reason"]
+
+    post = lambda body: call(f"{url}/api/aggregates", body)
+    status, _, answer = post({"patterns": [f"{levels}/*/*.nc", f"!{levels}/uas/*.nc"]})
+    assert status == 400 and answer["errors"][0]["reason"] == "excludes no file", answer
+    status, _, answer = post({"patterns": [f"{levels}/tas/*.nc", f"!{levels}/*/*.nc"]})
+    assert status == 400 and "leave no file" in answer["error"], answer
+    status, _, answer = post({"patterns": [f"{levels}/^(hurs|tas)/*.nc"]})
+    assert status == 400 and "not regular expressions" in answer["errors"][0]["reason"], answer
+
+
 def test_requests_are_checked(site):
     url, data, base = site
     post = lambda body: call(f"{url}/api/aggregates", body)
