@@ -213,6 +213,9 @@ def test_preview_before_joining(site):
     groups = {g["name"]: (g["files"], g["excluded"]) for g in seen[pattern]["groups"]}
     assert groups == {"hurs": (3, 0), "sfcWind": (3, 3), "tas": (3, 0)}
     assert seen[minus]["kind"] == "exclusion" and seen[minus]["files"] == 3
+    # A * in the file name groups nothing, so nothing is listed.
+    status, _, answer = call(f"{url}/api/patterns", {"patterns": [f"{levels}/tas/*.nc"]})
+    assert status == 200 and "groups" not in answer["entries"][0], answer
     # Nothing is built, and problems are answered, not refused.
     status, _, answer = call(f"{url}/api/patterns", {"patterns": [f"{levels}/^tas/*.nc"]})
     assert status == 200 and "not regular expressions" in answer["entries"][0]["problems"][0]["reason"]

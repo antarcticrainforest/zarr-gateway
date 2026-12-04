@@ -260,6 +260,20 @@ main {
 .joining .chips button:hover { color: var(--text); border-color: var(--accent); }
 .joining .chips button.off { color: var(--muted); text-decoration: line-through; border-style: dashed; }
 .joining .chips button.partial { border-style: dashed; }
+.joining details.names { flex-basis: 100%; margin: 0.1rem 0; }
+.joining details.names summary { cursor: pointer; color: var(--accent-strong); font-size: 0.85rem; }
+.joining details.names input {
+  display: block;
+  width: min(16rem, 100%);
+  margin: 0.45rem 0 0.4rem;
+  padding: 0.3rem 0.55rem;
+  font: 0.8rem var(--mono);
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.joining li .row-note { flex-basis: 100%; margin: 0; color: var(--muted); font-size: 0.8rem; }
 .join-row { display: flex; align-items: center; flex-wrap: wrap; gap: 0.6rem; margin-top: 0.8rem; }
 .join-row label {
   margin-left: auto;

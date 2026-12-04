@@ -205,8 +205,9 @@ are all public need no token (`/a/-/...`).
   `(tas|pr)`) gets a hint. `POST /api/patterns` with the same `files`
   and `patterns` answers what each entry would match, without joining:
   counts, problems, and per pattern its files by the name its first
-  wildcard matched (`.../day/*/v1/*.nc` gives one group per variable),
-  with what exclusions take away. The answer comes at once (`201`, `Location` is the
+  wildcard matched (`.../day/*/v1/*.nc` gives one group per variable,
+  up to 1,000; none when each name has one file), with what exclusions
+  take away. The answer comes at once (`201`, `Location` is the
   status URL); the files are read in the background. The same files always
   give the same id: asking again returns the stored aggregate, or builds it
   anew if a file changed.

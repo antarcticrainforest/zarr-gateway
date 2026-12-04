@@ -86,6 +86,8 @@ Enter adds a pattern, as it cannot be inspected on its own), or paste
 several lines at once. Each entry shows how many files it matches, and a
 pattern lists what its first `*` matched (with `.../day/*/v1/*.nc`, the
 variables): click a name to leave it out, click again to put it back.
+More than 30 names are folded under "Choose among N directories", with a
+filter field (type `cl` for `clh`, `cll`, `clt`, ...).
 **Exclude** leaves out whatever the field matches, e.g. some years of one
 variable. Pick the dimension to join along (the first file's
 dimensions are suggested) and press **Join files**: the page shows how

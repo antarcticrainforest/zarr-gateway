@@ -325,7 +325,7 @@ function renderItems() {
         const why = seen.problems.map((p) => (p.file === item ? p.reason : `${p.file}: ${p.reason}`));
         row.append(Object.assign(document.createElement("p"), { className: "row-problem", textContent: why.join("; ") }));
       }
-      if (seen?.groups) row.append(chips(item, seen.groups));
+      if (seen?.groups || seen?.names) row.append(names(item, seen));
       return row;
     }),
   );
@@ -382,6 +382,54 @@ function exclusionFor(pattern, name) {
   return "!" + parts.join("/");
 }
 
+// Patterns whose folded list of names is open, and what their filters hold,
+// so that a new answer from the gateway keeps them as they were.
+const opened = new Set();
+const filters = new Map();
+// More names than this are folded away, with a filter.
+const FOLD = 30;
+
+// What a pattern's first * matched: a few names as buttons; many folded
+// under "Choose among N", with a filter; too many only counted.
+function names(pattern, seen) {
+  const parts = pattern.split("/");
+  const level = parts.findIndex((p) => /[*?[{]/.test(p));
+  const what = level >= 0 && level < parts.length - 1 ? "directories" : "names";
+  if (!seen.groups) {
+    return Object.assign(document.createElement("p"), {
+      className: "row-note",
+      textContent: `${seen.names} ${what} at the first *: too many to list`,
+    });
+  }
+  const list = chips(pattern, seen.groups);
+  if (seen.groups.length <= FOLD) return list;
+  const fold = Object.assign(document.createElement("details"), { className: "names" });
+  fold.open = opened.has(pattern);
+  fold.addEventListener("toggle", () => (fold.open ? opened.add(pattern) : opened.delete(pattern)));
+  const out = seen.groups.filter((g) => g.excluded === g.files).length;
+  const summary = document.createElement("summary");
+  summary.textContent = `Choose among ${seen.groups.length} ${what}` + (out ? ` (${out} left out)` : "");
+  const filter = Object.assign(document.createElement("input"), {
+    type: "search",
+    placeholder: "Filter, e.g. cl",
+    value: filters.get(pattern) ?? "",
+  });
+  filter.setAttribute("aria-label", `Filter the ${what}`);
+  const apply = () => {
+    filters.set(pattern, filter.value);
+    const text = filter.value.trim().toLowerCase();
+    for (const chip of list.children) chip.hidden = Boolean(text) && !chip.dataset.name.toLowerCase().includes(text);
+  };
+  filter.addEventListener("input", apply);
+  // Enter in the filter neither joins nor adds anything.
+  filter.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") event.preventDefault();
+  });
+  apply();
+  fold.append(summary, filter, list);
+  return fold;
+}
+
 // A pattern's names as buttons: click one to leave it out, again to put it back.
 function chips(pattern, groups) {
   const box = Object.assign(document.createElement("div"), { className: "chips" });
@@ -391,6 +439,7 @@ function chips(pattern, groups) {
       type: "button",
       textContent: `${group.name} ${group.excluded && kept ? `${kept}/${group.files}` : group.files}`,
     });
+    chip.dataset.name = group.name;
     if (group.excluded === group.files) chip.classList.add("off");
     else if (group.excluded) chip.classList.add("partial");
     chip.title = !group.excluded

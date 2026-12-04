@@ -1155,10 +1155,11 @@ struct EntryPreview {
     problems: Vec<FileProblem>,
     /// For a pattern: its files by the name its first wildcard (or brace)
     /// component matched, e.g. the variable in `.../day/*/v1/*.nc`; left
-    /// out when there are more than 100 names.
+    /// out when there are more than 1000 names, or when each name has one
+    /// file (a `*` in the file name).
     #[serde(skip_serializing_if = "Option::is_none")]
     groups: Option<Vec<Group>>,
-    /// How many names there are, when more than 100.
+    /// How many names there are, when more than 1000.
     #[serde(skip_serializing_if = "Option::is_none")]
     names: Option<usize>,
 }
@@ -1657,7 +1658,10 @@ impl AppState {
                         }
                     }
                 }
+                // Names that group nothing (one file each, as with a `*` in
+                // the file name) are not worth listing.
                 let names = groups.len();
+                let grouping = names < entry.matched.iter().filter(|(_, n)| n.is_some()).count();
                 EntryPreview {
                     entry: entry.text.clone(),
                     kind: entry.kind,
@@ -1671,9 +1675,9 @@ impl AppState {
                             reason: why.clone(),
                         })
                         .collect(),
-                    groups: (names > 0 && names <= MOST_GROUPS)
+                    groups: (grouping && names <= MOST_GROUPS)
                         .then(|| groups.into_values().collect()),
-                    names: (names > MOST_GROUPS).then_some(names),
+                    names: (grouping && names > MOST_GROUPS).then_some(names),
                 }
             })
             .collect();
@@ -1691,7 +1695,7 @@ impl AppState {
 }
 
 /// Most names a preview lists per pattern.
-const MOST_GROUPS: usize = 100;
+const MOST_GROUPS: usize = 1000;
 
 /// Join files into one store.
 ///
@@ -2410,6 +2414,12 @@ mod tests {
             .collect();
         assert_eq!(names, ["clh", "clt"]);
 
+        // A `*` in the file name groups nothing: no list.
+        let preview = state
+            .preview(&[], &[format!("{root}/day/clh/v1/*.nc")], 100)
+            .unwrap();
+        assert!(preview.entries[0].groups.is_none() && preview.entries[0].names.is_none());
+
         // Problems are listed, not refused.
         let preview = state
             .preview(&[], &[format!("{root}/day/^clh/v1/*.nc")], 100)
@@ -2420,6 +2430,26 @@ mod tests {
                 .reason
                 .contains("not regular expressions")
         );
+    }
+
+    #[test]
+    fn previews_count_names_beyond_the_most_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..=MOST_GROUPS {
+            let d = dir.path().join(format!("v{i:04}"));
+            std::fs::create_dir(&d).unwrap();
+            std::fs::write(d.join("a.nc"), b"").unwrap();
+            std::fs::write(d.join("b.nc"), b"").unwrap();
+        }
+        let state = state(&[dir.path()], Some("t"));
+        let pattern = format!("{}/*/*.nc", dir.path().display());
+        let preview = state.preview(&[], &[pattern], 10_000).unwrap();
+        let entry = &preview.entries[0];
+        assert_eq!(
+            (entry.files, entry.names),
+            (2 * (MOST_GROUPS + 1), Some(MOST_GROUPS + 1))
+        );
+        assert!(entry.groups.is_none());
     }
 
     #[test]
