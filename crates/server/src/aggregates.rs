@@ -33,6 +33,8 @@ pub struct AggregateSettings {
     pub max_files: usize,
     /// Aggregates built at the same time; more wait in line.
     pub builds: usize,
+    /// Files one build reads at the same time.
+    pub reads: usize,
 }
 
 impl Default for AggregateSettings {
@@ -42,6 +44,7 @@ impl Default for AggregateSettings {
             keep_unused: 30.0,
             max_files: 10_000,
             builds: 2,
+            reads: 8,
         }
     }
 }
@@ -57,9 +60,16 @@ impl AggregateSettings {
             "aggregates.max_files must be at least 1"
         );
         anyhow::ensure!(self.builds >= 1, "aggregates.builds must be at least 1");
+        anyhow::ensure!(
+            (1..=64).contains(&self.reads),
+            "aggregates.reads must be between 1 and 64"
+        );
         Ok(())
     }
 }
+
+/// A build logs its progress every this many files.
+const PROGRESS_EVERY: usize = 100;
 
 /// How long an opened aggregate is trusted before its document is
 /// `stat`ed again.
@@ -302,19 +312,56 @@ impl Aggregates {
         let this = self.clone();
         let job_id = id.clone();
         runtime.spawn(async move {
+            if this.permits.available_permits() == 0 {
+                tracing::info!(
+                    "aggregate {job_id}: waiting for one of {} builds to finish",
+                    this.settings.builds
+                );
+            }
             let permit = this.permits.clone().acquire_owned().await;
             let worker = this.clone();
             let build_id = job_id.clone();
+            let reads = worker.settings.reads;
             let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let options = Options { concat_dim };
-                let progress = |n: usize| read.store(n, Ordering::Relaxed);
-                match build(&files, &options, &worker.allow, &progress) {
+                let started = Instant::now();
+                tracing::info!(
+                    "aggregate {build_id}: reading {total} files along {}, {reads} at a time",
+                    options.concat_dim
+                );
+                let progress = |n: usize| {
+                    read.store(n, Ordering::Relaxed);
+                    if n.is_multiple_of(PROGRESS_EVERY) && n < total {
+                        let rate = n as f64 / started.elapsed().as_secs_f64();
+                        tracing::info!(
+                            "aggregate {build_id}: read {n} of {total} files ({rate:.1} files/s, about {:.0} s left)",
+                            (total - n) as f64 / rate
+                        );
+                    }
+                };
+                let result = match build(&files, &options, &worker.allow, reads, &progress) {
                     Ok(aggregate) => aggregate
                         .write(&worker.path(&build_id))
                         .map_err(|e| Problems::one(format!("cannot store the aggregate: {e}"))),
                     Err(problems) => Err(problems),
+                };
+                let secs = started.elapsed().as_secs_f64();
+                match &result {
+                    Ok(()) => tracing::info!(
+                        "aggregate {build_id}: ready after {secs:.1} s ({:.1} files/s)",
+                        total as f64 / secs
+                    ),
+                    Err(problems) => tracing::info!(
+                        "aggregate {build_id}: failed after {secs:.1} s with {} problems, the first: {}",
+                        problems.len(),
+                        problems.list.first().map_or(String::new(), |p| match &p.file {
+                            Some(f) => format!("{}: {}", f.display(), p.reason),
+                            None => p.reason.clone(),
+                        })
+                    ),
                 }
+                result
             })
             .await;
             this.opened.invalidate(&job_id);

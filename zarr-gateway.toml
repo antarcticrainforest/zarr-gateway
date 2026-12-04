@@ -12,7 +12,6 @@
 #   [Service]
 #   User=zarrgw                                  # never root: it refuses
 #   EnvironmentFile=/etc/zarr-gateway/env
-#   Environment=ZARR_GATEWAY_LOG=info            # log level: warn (default), info, debug
 #   ExecStart=/usr/local/bin/zarr-gateway serve --config /etc/zarr-gateway/gateway.toml
 #
 # nginx:  location / { proxy_pass http://127.0.0.1:8321; }
@@ -53,6 +52,18 @@ public = [
 # The address users reach the gateway at. `zarr-gateway link` builds the
 # URLs it prints from it.
 public_url = "https://${ZG_HOST:-zarr.example.org}"
+
+# How much the gateway logs, on stderr (the journal under systemd):
+#   "error"  only errors
+#   "warn"   also warnings (default)
+#   "info"   also builds of aggregates (start, every 100 files, end) and
+#            cleanup
+#   "debug"  also every request (method, path, status, time; tokens shown
+#            as ***) and every file a build reads, with its time
+# For a one-off look, `-v` (info) or `-vv` (debug) on the command line
+# overrides this, and so does ZARR_GATEWAY_LOG (a full tracing filter, e.g.
+# "info,tower_http=debug").
+log_level = "info"
 
 [links]
 # Signed links open one file for anyone until they expire, without the
@@ -124,12 +135,21 @@ keep_unused = 30
 # Most files one request may join, after expanding patterns.
 max_files = 10000
 
-# Aggregates built at the same time; further requests wait in line. A build
-# reads file headers one after another, so this caps the load on the file
-# system.
-builds = 10
+# Aggregates built at the same time; further requests wait in line. With
+# `reads` below, at most builds x reads files are read at once, which caps
+# the load on the file system.
+builds = 2
 
-# Open files are not set here: a build keeps one file open, and at start the
-# gateway raises its limit to the hard limit (`ulimit -Hn`, at most 65536),
-# keeping an eighth of it for each cache of open files. Raise the hard limit
-# if it is low (systemd: LimitNOFILE=65536 in the unit).
+# Files one build reads at the same time. On a network file system (Lustre)
+# a build mostly waits, so reading several at once is faster. netCDF4/HDF5
+# headers are read one HDF5 call at a time in the whole process, which
+# limits the gain for those files (about 20% in tests).
+# With log_level = "info" (above) the log shows every build: its start,
+# every 100 files with the rate and the time left, and its end; "debug"
+# adds the time of each file.
+reads = 8
+
+# Open files are not set here: a build keeps `reads` files open, and at
+# start the gateway raises its limit to the hard limit (`ulimit -Hn`, at most
+# 65536), keeping an eighth of it for each cache of open files. Raise the
+# hard limit if it is low (systemd: LimitNOFILE=65536 in the unit).

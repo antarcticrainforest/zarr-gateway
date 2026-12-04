@@ -173,6 +173,7 @@ dir         = "/var/lib/zarr-gateway/aggregates"
 keep_unused = 30      # days until an unused aggregate is deleted; 0 = keep
 max_files   = 10000   # per request, after expanding patterns
 builds      = 2       # built at the same time; more wait in line
+reads       = 8       # files one build reads at the same time
 ```
 
 ```console
@@ -210,11 +211,16 @@ are all public need no token (`/a/-/...`).
   (`more_errors` counts the rest); there is no outer join. Global and
   other variable attributes that differ are dropped and listed in
   `warnings`.
-- **Builds** read one file at a time and close it before the next, so
-  joining thousands of files needs neither many open files nor much
-  memory (600 daily files: half a second, 35 MB). At start the gateway
-  raises its open-file limit to the hard limit (`ulimit -Hn`, at most
-  65,536); caches of open files keep to an eighth of it each.
+- **Builds** read `reads` files at a time (default 8) and close each
+  before opening the next, so joining thousands of files needs neither
+  many open files nor much memory (600 daily files: half a second, 35 MB
+  on a local disk). netCDF4/HDF5 headers are read one HDF5 call at a time
+  in the whole process, so `reads` helps them less (about 20% with
+  file-system latency). With `log_level = "info"` or `-v` the log shows
+  each build: its start, every 100 files with the rate and time left, and
+  its end; `debug` or `-vv` adds the time of each file. At start the gateway raises its open-file limit to the hard limit
+  (`ulimit -Hn`, at most 65,536); caches of open files keep to an eighth
+  of it each.
 - **Stored** as `{dir}/{id}.json`: the files with their size and mtime and
   the merged metadata, no byte ranges, so it grows with the number of
   files (about 200 bytes each), not with the number of chunks. A file
@@ -238,9 +244,18 @@ then the defaults:
 | uncompressed data, python | `--python-raw` | `[encoding] python_raw` (default `compress`) |
 | compressed data, python | `--python-native` | `[encoding] python_native` (default `pass-through`) |
 | aggregates | | `[aggregates]` (off unless `dir` is set) |
+| log level | `-v` (info), `-vv` (debug), or `ZARR_GATEWAY_LOG` | `log_level`: `error`, `warn` (default), `info`, `debug` |
 
 `DIR` and `--public` replace the lists from the config rather than adding
 to them. Link and aggregate settings come from the config only.
+
+The log goes to stderr. `info` adds the builds of aggregates (start, every
+100 files with the rate and time left, end) and cleanup; `debug` adds every
+request (method, path, status and time, with tokens and signed links shown
+as `***`) and each file a build reads, with its time. `-v` and `-vv` win
+over `ZARR_GATEWAY_LOG` (a full `tracing` filter, for experts), which wins
+over `log_level`. The level applies to the gateway's own lines; libraries
+stay at `warn`.
 
 ```toml
 bind  = "127.0.0.1:8321"
@@ -250,6 +265,7 @@ dirs   = ["/work/bb1234", "/pool/data/ERA5"]   # what may be served (with the to
 public = ["/pool/data/ERA5"]                   # readable by anyone, no token; inside `dirs`
 
 public_url = "https://gateway.example.org"     # base URL printed by `zarr-gateway link`
+log_level  = "warn"                            # error, warn, info (builds), debug (requests, files read)
 
 [links]
 allow_public   = true               # the token holder may create signed links

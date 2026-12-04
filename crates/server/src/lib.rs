@@ -477,8 +477,50 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         .route("/api/aggregates", post(create_aggregate))
         .route("/api/aggregates/{id}", get(aggregate_status))
         .layer(cors)
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(RequestSpan))
         .with_state(state))
+}
+
+/// The span of a request in the log (at debug): method and path, with the
+/// token or signed link in the path and any `token=` in the query hidden,
+/// since logs are often kept and read more widely than the gateway's config.
+#[derive(Clone, Copy)]
+struct RequestSpan;
+
+impl<B> tower_http::trace::MakeSpan<B> for RequestSpan {
+    fn make_span(&mut self, request: &axum::http::Request<B>) -> tracing::Span {
+        tracing::debug_span!(
+            "request",
+            method = %request.method(),
+            path = %hide_secrets(request.uri())
+        )
+    }
+}
+
+/// `uri` with secrets replaced by `***`: the token in `/z/TOKEN/...` and
+/// `/a/TOKEN/...` (not `-`, the public form), the signed link in
+/// `/s/LINK/...`, and the value of `token=` in the query.
+fn hide_secrets(uri: &axum::http::Uri) -> String {
+    let mut parts: Vec<&str> = uri.path().split('/').collect();
+    if parts.len() > 2 && matches!(parts[1], "z" | "a" | "s") && parts[2] != "-" {
+        parts[2] = "***";
+    }
+    let mut shown = parts.join("/");
+    if let Some(query) = uri.query() {
+        let pairs: Vec<&str> = query
+            .split('&')
+            .map(|pair| {
+                if pair.starts_with("token=") {
+                    "token=***"
+                } else {
+                    pair
+                }
+            })
+            .collect();
+        shown.push('?');
+        shown.push_str(&pairs.join("&"));
+    }
+    shown
 }
 
 /// Serve until Ctrl-C.
@@ -1745,6 +1787,36 @@ pub fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_logs_hide_secrets() {
+        let shown = |uri: &str| hide_secrets(&uri.parse().unwrap());
+        assert_eq!(
+            shown("/z/abc123/python/work/tas.zarr/.zmetadata"),
+            "/z/***/python/work/tas.zarr/.zmetadata"
+        );
+        assert_eq!(
+            shown("/a/abc123/browser/0264.zarr/tas/0.0.0"),
+            "/a/***/browser/0264.zarr/tas/0.0.0"
+        );
+        assert_eq!(
+            shown("/s/eyJwIjoi.sig/python/.zmetadata"),
+            "/s/***/python/.zmetadata"
+        );
+        assert_eq!(
+            shown("/z/-/python/pool/era5.zarr/.zattrs"),
+            "/z/-/python/pool/era5.zarr/.zattrs"
+        );
+        assert_eq!(
+            shown("/api/aggregates/0264?token=abc123"),
+            "/api/aggregates/0264?token=***"
+        );
+        assert_eq!(
+            shown("/?path=/work/x.nc&token=abc&join=a"),
+            "/?path=/work/x.nc&token=***&join=a"
+        );
+        assert_eq!(shown("/docs"), "/docs");
+    }
 
     fn state(roots: &[&Path], token: Option<&str>) -> AppState {
         AppState {

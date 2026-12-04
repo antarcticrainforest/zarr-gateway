@@ -6,6 +6,8 @@
 //! token = "change-me"
 //! dirs   = ["/work/bb1234", "/pool/data/ERA5"]
 //! public = ["/pool/data/ERA5"]
+//! public_url = "https://gateway.example.org"
+//! log_level  = "warn"     # error, warn, info or debug; -v / -vv override it
 //!
 //! [links]
 //! allow_public   = true
@@ -18,6 +20,7 @@
 //! keep_unused = 30      # days until an unused one is deleted; 0 = keep
 //! max_files   = 10000   # per request
 //! builds      = 2       # built at the same time
+//! reads       = 8       # files one build reads at the same time
 //! ```
 //!
 //! Relative paths are relative to the config file, `~/` is the home
@@ -36,7 +39,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{bail, ensure, Context};
 use serde::{Deserialize, Deserializer};
 use zarr_gateway_server::links::{Expiry, MIN_KEY_BYTES};
 use zarr_gateway_server::{AggregateSettings, LinkSettings};
@@ -57,6 +60,9 @@ pub struct Config {
     /// Base URL that `zarr-gateway link` prints links with, e.g. the
     /// address of a reverse proxy in front of the gateway.
     pub public_url: Option<String>,
+    /// How much to log: error, warn (default), info or debug. `-v`/`-vv`
+    /// and `ZARR_GATEWAY_LOG` take precedence.
+    pub log_level: Option<crate::logging::LogLevel>,
     #[serde(default)]
     pub links: Links,
     #[serde(default)]
@@ -77,6 +83,8 @@ pub struct AggregatesSection {
     pub max_files: usize,
     /// Aggregates built at the same time; more wait in line.
     pub builds: usize,
+    /// Files one build reads at the same time.
+    pub reads: usize,
 }
 
 impl Default for AggregatesSection {
@@ -87,6 +95,7 @@ impl Default for AggregatesSection {
             keep_unused: Days(d.keep_unused),
             max_files: d.max_files,
             builds: d.builds,
+            reads: d.reads,
         }
     }
 }
@@ -98,6 +107,7 @@ impl AggregatesSection {
             keep_unused: self.keep_unused.0,
             max_files: self.max_files,
             builds: self.builds,
+            reads: self.reads,
         };
         settings.validate()?;
         Ok(settings)
@@ -498,7 +508,16 @@ mod tests {
             0o600,
         );
         let config = Config::load(&path).unwrap();
+        assert_eq!(config.log_level, None);
         assert_eq!(config.bind.unwrap().port(), 9000);
+        let level = write(dir.path(), "l.toml", "log_level = \"DEBUG\"\n", 0o600);
+        assert_eq!(
+            Config::load(&level).unwrap().log_level,
+            Some(crate::logging::LogLevel::Debug)
+        );
+        let wrong = write(dir.path(), "w.toml", "log_level = \"trace\"\n", 0o600);
+        let err = format!("{:#}", Config::load(&wrong).unwrap_err());
+        assert!(err.contains("error, warn, info or debug"), "{err}");
         assert_eq!(
             config.dirs,
             [dir.path().join("data"), PathBuf::from("/abs")]
@@ -582,11 +601,9 @@ mod tests {
         assert!(x("${UNSET}").unwrap_err().contains("UNSET is not set"));
         assert!(x("${EMPTY}").is_err());
         assert!(x("${PROJECT").unwrap_err().contains("unterminated"));
-        assert!(
-            x("${9LIVES}")
-                .unwrap_err()
-                .contains("invalid variable name")
-        );
+        assert!(x("${9LIVES}")
+            .unwrap_err()
+            .contains("invalid variable name"));
     }
 
     #[test]
@@ -630,12 +647,10 @@ mod tests {
 
         // A default written in the file is a literal secret again.
         let open = write(dir.path(), "b.toml", "token = \"${UNSET:-x}\"\n", 0o644);
-        assert!(
-            Config::load_with(&open, &env)
-                .unwrap_err()
-                .to_string()
-                .contains("chmod 600")
-        );
+        assert!(Config::load_with(&open, &env)
+            .unwrap_err()
+            .to_string()
+            .contains("chmod 600"));
 
         let missing = write(dir.path(), "c.toml", "dirs = [\"${NOPE}/x\"]\n", 0o644);
         let err = format!("{:#}", Config::load_with(&missing, &env).unwrap_err());

@@ -496,13 +496,16 @@ impl Summary {
     }
 }
 
-/// Read every file and join them. Each file is closed again before the
-/// next is opened. `progress` is called with the number of files read.
+/// Read every file and join them, `reads` files at a time: each is
+/// summarised and closed again before its thread opens the next. On a
+/// network file system most of a file's time is waiting, so several at
+/// once are faster. `progress` is called with the number of files read.
 pub fn build(
     files: &[PathBuf],
     options: &Options,
     allow: &Allow,
-    progress: &dyn Fn(usize),
+    reads: usize,
+    progress: &(dyn Fn(usize) + Sync),
 ) -> std::result::Result<Aggregate, Problems> {
     let mut problems = Problems::default();
     if files.is_empty() {
@@ -517,16 +520,44 @@ pub fn build(
         }
     }
     sorted.dedup();
-    let mut summaries = Vec::with_capacity(sorted.len());
-    for (i, path) in sorted.into_iter().enumerate() {
-        let summary = Input::read(path, allow)
-            .map_err(|e| e.to_string())
-            .and_then(|input| Summary::of(&input, &options.concat_dim));
-        match summary {
-            Ok(summary) => summaries.push(summary),
-            Err(reason) => problems.file(path, reason),
+    // Results by position, so the join sees the files in path order
+    // whichever thread read them.
+    let results: Vec<parking_lot::Mutex<Option<std::result::Result<Summary, String>>>> = sorted
+        .iter()
+        .map(|_| parking_lot::Mutex::new(None))
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..reads.clamp(1, sorted.len()) {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(path) = sorted.get(i) else { break };
+                    let started = std::time::Instant::now();
+                    let summary = Input::read(path, allow)
+                        .map_err(|e| e.to_string())
+                        .and_then(|input| Summary::of(&input, &options.concat_dim));
+                    let ms = started.elapsed().as_secs_f64() * 1000.0;
+                    match &summary {
+                        Ok(_) => tracing::debug!("read {} in {ms:.0} ms", path.display()),
+                        Err(reason) => {
+                            tracing::debug!("{}: {reason} (after {ms:.0} ms)", path.display())
+                        }
+                    }
+                    *results[i].lock() = Some(summary);
+                    progress(done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+                }
+            });
         }
-        progress(i + 1);
+    });
+    let mut summaries = Vec::with_capacity(sorted.len());
+    for (path, result) in sorted.iter().zip(results) {
+        match result.into_inner() {
+            Some(Ok(summary)) => summaries.push(summary),
+            Some(Err(reason)) => problems.file(path, reason),
+            None => problems.file(path, "was not read"),
+        }
     }
     problems.check()?;
     join(summaries, options)

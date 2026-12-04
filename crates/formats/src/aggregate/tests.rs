@@ -1136,9 +1136,17 @@ fn files_on_disk() {
         &(72..105).map(|v| v as f32).collect::<Vec<_>>(),
     );
 
-    let read = std::cell::Cell::new(0);
-    let agg = build(&paths, &Options::default(), &Allow::all(), &|n| read.set(n)).unwrap();
-    assert_eq!(read.get(), 3);
+    // One reader and several give the same aggregate, in path order.
+    let read = std::sync::atomic::AtomicUsize::new(0);
+    let count = |n: usize| {
+        read.fetch_max(n, std::sync::atomic::Ordering::Relaxed);
+    };
+    let agg = build(&paths, &Options::default(), &Allow::all(), 1, &count).unwrap();
+    assert_eq!(read.load(std::sync::atomic::Ordering::Relaxed), 3);
+    let mut shuffled = paths.clone();
+    shuffled.reverse();
+    let parallel = build(&shuffled, &Options::default(), &Allow::all(), 8, &|_| {}).unwrap();
+    assert_eq!(parallel, agg);
     let stored = dir.path().join("agg.json");
     agg.write(&stored).unwrap();
     let ds = Aggregate::read(&stored)
@@ -1180,7 +1188,7 @@ fn files_on_disk() {
     let mut with_bad = paths.clone();
     with_bad.push(dir.path().join("missing.nc"));
     with_bad.push(paths[0].clone());
-    let err = build(&with_bad, &Options::default(), &Allow::all(), &|_| {}).unwrap_err();
+    let err = build(&with_bad, &Options::default(), &Allow::all(), 4, &|_| {}).unwrap_err();
     assert!(
         err.list.iter().any(|p| p.reason == "listed more than once"),
         "{err}"

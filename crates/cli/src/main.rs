@@ -1,6 +1,7 @@
 //! `zarr-gateway`: serve netCDF, HDF5 and GRIB files as Zarr, on demand.
 
 mod config;
+mod logging;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,11 @@ use zarr_gateway_core::Profile;
 #[derive(Parser)]
 #[command(name = "zarr-gateway", version, about)]
 struct Cli {
+    /// Log more: -v for info (builds, cleanup), -vv for debug (every request
+    /// and every file a build reads). Overrides ZARR_GATEWAY_LOG and the
+    /// config file's log_level.
+    #[arg(short, long, action = clap::ArgAction::Count, global = true)]
+    verbose: u8,
     #[command(subcommand)]
     command: Command,
 }
@@ -129,25 +135,16 @@ fn raise_open_file_limit() {
         }
         let wanted = limit.rlim_max.min(65_536);
         if limit.rlim_cur < wanted {
-            let before = limit.rlim_cur;
             limit.rlim_cur = wanted;
-            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 {
-                tracing::info!("open files: up to {wanted} (was {before})");
-            }
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
         }
     }
 }
 
 fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("ZARR_GATEWAY_LOG")
-                .unwrap_or_else(|_| "warn".into()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
-    raise_open_file_limit();
     let cli = Cli::parse();
+    logging::init(cli.verbose);
+    raise_open_file_limit();
     let result = match cli.command {
         Command::Serve {
             dirs,
@@ -256,6 +253,11 @@ fn serve(
         Some(path) => config::Config::load(path)?,
         None => config::Config::default(),
     };
+    logging::from_config(config.log_level);
+    tracing::info!(
+        "open files: up to {}",
+        zarr_gateway_formats::file::open_file_limit()
+    );
     let bind = bind
         .or(config.bind)
         .unwrap_or_else(|| DEFAULT_BIND.parse().unwrap());
@@ -554,6 +556,16 @@ fn print_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_line_is_consistent() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+        let cli = Cli::try_parse_from(["zarr-gateway", "serve", "-vv", "/data"]).unwrap();
+        assert_eq!(cli.verbose, 2);
+        let cli = Cli::try_parse_from(["zarr-gateway", "-v", "serve", "/data"]).unwrap();
+        assert_eq!(cli.verbose, 1);
+    }
 
     #[test]
     fn short_options() {
