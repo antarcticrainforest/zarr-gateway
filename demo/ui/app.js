@@ -255,6 +255,8 @@ async function open(path) {
 // Patterns have wildcards or braces; a leading "!" excludes what one matches.
 const isExclusion = (line) => line.startsWith("!");
 const isPattern = (line) => /[*?[{]/.test(line) || isExclusion(line);
+// Absolute, after the "!" of an exclusion.
+const isAbsolute = (line) => line.replace(/^!/, "").startsWith("/");
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 let items = [];
@@ -284,6 +286,7 @@ function renderItems() {
         type: "button",
         textContent: "✕",
         title: "Remove",
+        className: "remove",
       });
       remove.setAttribute("aria-label", `Remove ${item}`);
       remove.addEventListener("click", () => {
@@ -291,10 +294,25 @@ function renderItems() {
         renderItems();
         remember();
       });
-      row.append(Object.assign(document.createElement("code"), { textContent: item }));
+      // The whole path, wrapped after slashes where it is too long.
+      const path = document.createElement("code");
+      for (const [i, part] of item.split("/").entries()) {
+        if (i) path.append("/", document.createElement("wbr"));
+        path.append(part);
+      }
+      row.append(path);
       const kind = isExclusion(item) ? "excluded" : isPattern(item) ? "pattern" : "";
       if (kind) row.append(Object.assign(document.createElement("small"), { textContent: kind }));
-      row.append(remove);
+      // Copy, e.g. to paste into the field above and change a little.
+      const copier = Object.assign(document.createElement("button"), {
+        type: "button",
+        textContent: "Copy",
+        title: "Copy this path, e.g. to paste it into the field above and change it",
+        className: "copy",
+      });
+      copier.setAttribute("aria-label", `Copy ${item}`);
+      copier.addEventListener("click", () => copy(item, copier));
+      row.append(copier, remove);
       return row;
     }),
   );
@@ -306,9 +324,9 @@ function renderItems() {
 function add(text) {
   const lines = text.split(/\r?\n/).map((l) => l.trim().replace(/(.)\/+$/, "$1")).filter(Boolean);
   if (!lines.length) return false;
-  const relative = lines.find((l) => !l.startsWith("/"));
+  const relative = lines.find((l) => !isAbsolute(l));
   if (relative) {
-    status(`Enter an absolute path, starting with /: ${relative}`, true);
+    status(`Enter an absolute path, starting with / (or !/ to leave files out): ${relative}`, true);
     return false;
   }
   for (const line of lines) if (!items.includes(line)) items.push(line);
@@ -523,7 +541,7 @@ $("theme").addEventListener("click", () => {
 });
 
 const params = new URLSearchParams(location.search);
-items = [...new Set(params.getAll("join").filter((l) => l.startsWith("/")))];
+items = [...new Set(params.getAll("join").filter(isAbsolute))];
 renderItems();
 const initial = params.get("path");
 if (initial) {

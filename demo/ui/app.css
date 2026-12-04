@@ -225,10 +225,11 @@ main {
   display: flex;
   align-items: center;
   gap: 0.6rem;
-  padding: 0.3rem 0;
+  padding: 0.5rem 0;
   border-top: 1px solid var(--line);
 }
-.joining li code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; font-size: 0.85rem; }
+/* Long paths wrap (after slashes, see app.js) instead of scrolling. */
+.joining li code { flex: 1; min-width: 0; overflow-wrap: anywhere; line-height: 1.5; font-size: 0.85rem; }
 .joining li small { color: var(--accent-strong); font-size: 0.75rem; }
 .joining li button {
   padding: 0 0.45rem;
@@ -237,7 +238,10 @@ main {
   background: none;
   border-color: transparent;
 }
-.joining li button:hover { color: var(--bad); border-color: transparent; }
+.joining li button:hover { border-color: transparent; }
+.joining li button.copy { font-size: 0.8rem; }
+.joining li button.copy:hover { color: var(--accent-strong); }
+.joining li button.remove:hover { color: var(--bad); }
 .join-row { display: flex; align-items: center; flex-wrap: wrap; gap: 0.6rem; margin-top: 0.8rem; }
 .join-row label {
   margin-left: auto;
