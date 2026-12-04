@@ -8,6 +8,9 @@ gap/    zmla misses June 2024, which tas has
 cmor/   one directory per variable, time bounds in every file, as CMOR
         writes them (the same bounds in both directories)
 levels/ the scalar coordinate height: 2 m for hurs and tas, 10 m for sfcWind
+gridmap/ clivi and lai on a rotated grid, as CMOR writes it: a char
+        rotated_pole whose value differs (unset, "x"), same attributes
+gridpole/ the same, but lai's pole is elsewhere: a different grid
 public/ two years under the public prefix
 """
 
@@ -22,6 +25,21 @@ out = sys.argv[1]
 rng = np.random.default_rng(7)
 GRID = {"plev": 3, "lat": 16, "lon": 32}
 
+
+
+def rotate(path, var, value, pole_latitude):
+    """Put `var` on a rotated grid as CMOR does: a char `rotated_pole` whose
+    attributes define the grid; `value` None leaves it unset."""
+    import netCDF4
+    with netCDF4.Dataset(path, "a") as nc:
+        pole = nc.createVariable("rotated_pole", "S1")
+        pole.grid_mapping_name = "rotated_latitude_longitude"
+        pole.grid_north_pole_latitude = pole_latitude
+        pole.grid_north_pole_longitude = -162.0
+        pole.long_name = "coordinates of the rotated North Pole"
+        if value is not None:
+            pole[...] = np.array(value, dtype="S1")
+        nc[var].grid_mapping = "rotated_pole"
 
 def write(path, var, dims, year, months, encoding=None, units=None, bounds=False, height=None):
     t = pd.DatetimeIndex([f"{year}-{m:02d}-01" for m in months])
@@ -63,6 +81,11 @@ for year in (2023, 2024, 2025):
     for var in ("pr", "tas"):
         write(f"{out}/cmor/{var}/{var}_{year}.nc", var, ("time", "lat", "lon"), year, months,
               units="days since 1949-12-01", bounds=True)
+    for layout, var, value, pole in (("gridmap", "clivi", None, 39.25), ("gridmap", "lai", b"x", 39.25),
+                                     ("gridpole", "clivi", None, 39.25), ("gridpole", "lai", None, 40.0)):
+        path = f"{out}/{layout}/{var}/{var}_{year}.nc"
+        write(path, var, ("time", "lat", "lon"), year, months, units="days since 1949-12-01")
+        rotate(path, var, value, pole)
     for var, height in (("hurs", 2.0), ("sfcWind", 10.0), ("tas", 2.0)):
         write(f"{out}/levels/{var}/{var}_{year}.nc", var, ("time", "lat", "lon"), year, months,
               units="days since 1949-12-01", bounds=True, height=height)

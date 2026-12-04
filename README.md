@@ -221,7 +221,11 @@ are all public need no token (`/a/-/...`).
   `height` (2 m for `tas`, 10 m for `sfcWind`) or `plev`, are copied per
   variable (`height_tas`, `height_sfcWind`) and each variable's
   `coordinates` attribute names its copy; the files of one variable must
-  still agree. Times in different units are converted, with their bounds.
+  still agree. Grid mappings (`rotated_pole`, `crs`: variables named by a
+  `grid_mapping` attribute or carrying `grid_mapping_name`) hold no data
+  in CF, so only their attributes are compared, and all but descriptive
+  ones (`long_name`, `comment`, ...) must match: another pole is another
+  grid. Times in different units are converted, with their bounds.
   If anything does not fit, the status is `failed` with the problems and
   their files: overlaps once per pair of files, at most 1,000 problems
   (`more_errors` counts the rest); there is no outer join. Global and

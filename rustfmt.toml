@@ -1,0 +1,6 @@
+# The edition, for rustfmt run on a single file (as editors do): without it,
+# rustfmt does not see Cargo.toml's edition and formats in the old style
+# (e.g. `use anyhow::{bail, ensure, Context}`), which `cargo fmt --check`
+# then rejects.
+edition = "2024"
+style_edition = "2024"

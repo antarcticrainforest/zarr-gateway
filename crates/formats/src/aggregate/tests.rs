@@ -736,6 +736,142 @@ fn copies_scalar_coordinates_variables_disagree_on() {
     );
 }
 
+/// A netCDF `char` scalar holding `byte`.
+fn char_scalar(name: &str, byte: u8, attrs: Value) -> Array {
+    Array {
+        name: name.into(),
+        dims: Vec::new(),
+        shape: Vec::new(),
+        chunks: Vec::new(),
+        dtype: DType::new(Kind::Char, 1, ByteOrder::Little),
+        fill_value: FillValue::Null,
+        attrs: attrs.as_object().cloned().unwrap_or_default(),
+        source: Arc::new(Mem {
+            data: vec![byte],
+            shape: Vec::new(),
+            chunks: Vec::new(),
+            size: 1,
+            encoding: Encoding::raw(),
+        }),
+    }
+}
+
+/// `name(time, x)` on a rotated grid, as CMOR writes it: `rotated_pole`
+/// holds one meaningless char, its attributes define the grid.
+fn on_rotated(name: &str, byte: u8, pole_latitude: f64, long_name: &str) -> Vec<Array> {
+    let mut f = field(name, 2, 1, 0.0);
+    f.attrs.insert("grid_mapping".into(), json!("rotated_pole"));
+    let pole = char_scalar(
+        "rotated_pole",
+        byte,
+        json!({
+            "grid_mapping_name": "rotated_latitude_longitude",
+            "grid_north_pole_latitude": pole_latitude,
+            "grid_north_pole_longitude": -162.0,
+            "long_name": long_name,
+        }),
+    );
+    vec![time(&days(0, 2), DAYS), f, pole]
+}
+
+#[test]
+fn grid_mappings_compare_by_attributes() {
+    const NAME: &str = "coordinates of the rotated North Pole";
+    // The same grid with different values, which mean nothing: joined.
+    let (agg, ds) = join(&|| {
+        vec![
+            input(
+                "/d/clivi/clivi.nc",
+                on_rotated("clivi", 0, 39.25, NAME),
+                json!({}),
+            ),
+            input(
+                "/d/lai/lai.nc",
+                on_rotated("lai", b'x', 39.25, NAME),
+                json!({}),
+            ),
+        ]
+    });
+    assert_eq!(
+        ds.arrays["rotated_pole"].attrs["grid_north_pole_latitude"],
+        json!(39.25)
+    );
+    assert!(agg.warnings.is_empty(), "{:?}", agg.warnings);
+
+    // A descriptive attribute may differ: dropped, with a warning.
+    let (agg, ds) = join(&|| {
+        vec![
+            input(
+                "/d/clivi/clivi.nc",
+                on_rotated("clivi", 0, 39.25, NAME),
+                json!({}),
+            ),
+            input(
+                "/d/lai/lai.nc",
+                on_rotated("lai", 0, 39.25, "rotated pole"),
+                json!({}),
+            ),
+        ]
+    });
+    assert!(!ds.arrays["rotated_pole"].attrs.contains_key("long_name"));
+    assert!(
+        agg.warnings
+            .iter()
+            .any(|w| w.contains("rotated_pole: dropped attributes") && w.contains("long_name"))
+    );
+
+    // Another pole is another grid.
+    let p = problems(&|| {
+        vec![
+            input(
+                "/d/clivi/clivi.nc",
+                on_rotated("clivi", 0, 39.25, NAME),
+                json!({}),
+            ),
+            input("/d/lai/lai.nc", on_rotated("lai", 0, 40.0, NAME), json!({})),
+        ]
+    });
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(
+        has(
+            &p,
+            Some("/d/lai/lai.nc"),
+            "rotated_pole: grid_north_pole_latitude is 40.0, but 39.25 in /d/clivi/clivi.nc (a different grid)"
+        ),
+        "{p:?}"
+    );
+}
+
+#[test]
+fn text_values_are_shown() {
+    // Two variables, so only the label can differ.
+    let file = |path: &str, var: &str, byte: u8| {
+        input(
+            path,
+            vec![
+                time(&days(0, 1), DAYS),
+                field(var, 1, 1, 0.0),
+                char_scalar("label", byte, json!({})),
+            ],
+            json!({}),
+        )
+    };
+    let p = problems(&|| vec![file("/d/a.nc", "pr", b'a'), file("/d/b.nc", "tas", b'b')]);
+    assert!(
+        has(&p, Some("/d/b.nc"), "label is \"b\", but \"a\" in /d/a.nc"),
+        "{p:?}"
+    );
+    let p = problems(&|| vec![file("/d/a.nc", "pr", 0), file("/d/b.nc", "tas", b'"')]);
+    assert!(
+        has(
+            &p,
+            Some("/d/b.nc"),
+            "label is \"\\\"\", but \"\\0\" in /d/a.nc"
+        ),
+        "{p:?}"
+    );
+}
+
 #[test]
 fn reports_what_does_not_fit() {
     // Two files of the same variable with the same step.

@@ -165,6 +165,27 @@ def test_scalar_coordinates_per_variable(site):
     assert float(ds.sfcWind.height_sfcWind) == 10.0 and float(ds.tas.height_tas) == 2.0
 
 
+def test_grid_mappings_compare_by_attributes(site):
+    # rotated_pole holds a char that differs between clivi and lai; only its
+    # attributes define the grid.
+    url, data, _ = site
+    ready = join(url, patterns=[f"{data}/gridmap/*/*.nc"])
+    assert ready["status"] == "ready", ready
+    ds = xr.open_zarr(f"{url}/a/{TOKEN}/python/{ready['store']}", consolidated=True)
+    assert ds["rotated_pole"].attrs["grid_north_pole_latitude"] == 39.25
+    # xarray would stack rotated_pole along time: compared without it.
+    parts = [xr.open_mfdataset(sorted(glob.glob(f"{data}/gridmap/{v}/*.nc")), combine="by_coords",
+                               combine_attrs="drop_conflicts", drop_variables=["rotated_pole"])
+             for v in ("clivi", "lai")]
+    ref = xr.merge(parts, join="outer", combine_attrs="drop_conflicts").load()
+    assert same(ds.drop_vars("rotated_pole"), ref)
+    # Another pole is another grid.
+    failed = join(url, patterns=[f"{data}/gridpole/*/*.nc"])
+    assert failed["status"] == "failed"
+    reasons = [e["reason"] for e in failed["errors"]]
+    assert any("grid_north_pole_latitude is 40.0, but 39.25" in r for r in reasons), reasons
+
+
 def test_every_problem_is_listed(site):
     url, data, _ = site
     failed = join(url, patterns=[f"{data}/gap/*/*.nc"])

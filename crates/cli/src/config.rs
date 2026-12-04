@@ -39,7 +39,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, ensure, Context};
+use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Deserializer};
 use zarr_gateway_server::links::{Expiry, MIN_KEY_BYTES};
 use zarr_gateway_server::{AggregateSettings, LinkSettings};
@@ -601,9 +601,11 @@ mod tests {
         assert!(x("${UNSET}").unwrap_err().contains("UNSET is not set"));
         assert!(x("${EMPTY}").is_err());
         assert!(x("${PROJECT").unwrap_err().contains("unterminated"));
-        assert!(x("${9LIVES}")
-            .unwrap_err()
-            .contains("invalid variable name"));
+        assert!(
+            x("${9LIVES}")
+                .unwrap_err()
+                .contains("invalid variable name")
+        );
     }
 
     #[test]
@@ -647,10 +649,12 @@ mod tests {
 
         // A default written in the file is a literal secret again.
         let open = write(dir.path(), "b.toml", "token = \"${UNSET:-x}\"\n", 0o644);
-        assert!(Config::load_with(&open, &env)
-            .unwrap_err()
-            .to_string()
-            .contains("chmod 600"));
+        assert!(
+            Config::load_with(&open, &env)
+                .unwrap_err()
+                .to_string()
+                .contains("chmod 600")
+        );
 
         let missing = write(dir.path(), "c.toml", "dirs = [\"${NOPE}/x\"]\n", 0o644);
         let err = format!("{:#}", Config::load_with(&missing, &env).unwrap_err());

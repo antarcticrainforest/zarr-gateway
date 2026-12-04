@@ -28,7 +28,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use zarr_gateway_core::{Array, ArraySource, DType, Dataset, Encoding, Error, Filter, Result};
+use zarr_gateway_core::{
+    Array, ArraySource, DType, Dataset, Encoding, Error, Filter, Kind, Result,
+};
 
 use crate::file::FileIdentity;
 use crate::kerchunk::{parse_dtype, parse_fill};
@@ -458,10 +460,14 @@ impl Summary {
             let small = a.dtype.size * a.shape.iter().product::<u64>() as usize <= COMPARE_LIMIT;
             let (fingerprint, shown) = if !a.dims.iter().any(|d| d == dim) && small {
                 let raw = read_array(a).map_err(|e| format!("cannot read {name}: {e}"))?;
-                let shown = (a.shape.iter().product::<u64>() <= 4)
-                    .then(|| to_f64s(&raw, &a.dtype).ok())
-                    .flatten()
-                    .map(|values| show_values(&values, attr_str(&a.attrs, "units")));
+                let shown = if a.dtype.kind == Kind::Char {
+                    (raw.len() <= 64).then(|| show_text(&raw))
+                } else {
+                    (a.shape.iter().product::<u64>() <= 4)
+                        .then(|| to_f64s(&raw, &a.dtype).ok())
+                        .flatten()
+                        .map(|values| show_values(&values, attr_str(&a.attrs, "units")))
+                };
                 (Some(Sha256::digest(&raw).into()), shown)
             } else {
                 (None, None)
@@ -647,6 +653,42 @@ fn show_values(values: &[f64], units: Option<&str>) -> String {
         _ => shown,
     }
 }
+
+/// Characters as text in quotes: `"x"`, `"\0"` for an unset netCDF char.
+fn show_text(bytes: &[u8]) -> String {
+    let text: String = bytes
+        .iter()
+        .map(|&b| match b {
+            0 => "\\0".to_string(),
+            b'"' => "\\\"".to_string(),
+            32..=126 => (b as char).to_string(),
+            _ => format!("\\x{b:02x}"),
+        })
+        .collect();
+    format!("\"{text}\"")
+}
+
+/// The variables named by a `grid_mapping` attribute: `rotated_pole`, or
+/// `crs` in the extended form `crs: lat lon crs2: x y`.
+fn grid_mapping_names(value: &str) -> Vec<&str> {
+    let tokens: Vec<&str> = value.split_whitespace().collect();
+    if tokens.iter().any(|t| t.ends_with(':')) {
+        tokens.iter().filter_map(|t| t.strip_suffix(':')).collect()
+    } else {
+        tokens
+    }
+}
+
+/// Attributes of a grid mapping that describe it rather than define it:
+/// files may differ in them (they are dropped then, with a warning).
+const DESCRIPTIVE_ATTRS: &[&str] = &[
+    "long_name",
+    "comment",
+    "description",
+    "references",
+    "note",
+    "history",
+];
 
 /// Why `a` (called `label`) is not `b` of `other`, with values if few.
 fn differs(label: &str, name: &str, a: &ArrayInfo, b: &ArrayInfo, other: &Path) -> String {
@@ -974,14 +1016,14 @@ fn join(summaries: Vec<Summary>, options: &Options) -> std::result::Result<Aggre
             }
         }
         for ((i, other), c) in clashes {
-            let what = if c.count == positions[i].len() as u64 {
+            let what = if c.count == 1 {
+                format!("1 step of {name} ({})", span(c.first, c.last))
+            } else if c.count == positions[i].len() as u64 {
                 format!(
                     "all {} steps of {name} ({})",
                     c.count,
                     span(c.first, c.last)
                 )
-            } else if c.count == 1 {
-                format!("1 step of {name} ({})", span(c.first, c.last))
             } else {
                 format!("{} steps of {name} ({})", c.count, span(c.first, c.last))
             };
@@ -1063,6 +1105,18 @@ fn join(summaries: Vec<Summary>, options: &Options) -> std::result::Result<Aggre
 
     let skip: Vec<&str> = std::iter::once(dim).chain(bounds_name.as_deref()).collect();
     let split = split_scalars(&summaries, &names, &holders, &skip, &mut problems);
+    // Grid mappings (CF 5.6) hold no data: their attributes are the grid.
+    let mut mappings: HashSet<&str> = HashSet::new();
+    for s in &summaries {
+        for (name, a) in &s.arrays {
+            if a.attrs.contains_key("grid_mapping_name") {
+                mappings.insert(name);
+            }
+            if let Some(value) = attr_str(&a.attrs, "grid_mapping") {
+                mappings.extend(grid_mapping_names(value));
+            }
+        }
+    }
 
     let mut arrays: Vec<ArraySpec> = Vec::new();
     for name in &names {
@@ -1160,9 +1214,39 @@ fn join(summaries: Vec<Summary>, options: &Options) -> std::result::Result<Aggre
                 .map(|(_, s)| *s)
                 .collect()
         };
+        let mapping = !is_joined && mappings.contains(name.as_str());
         for &i in &hs[1..] {
             let a = &summaries[i].arrays[name];
             let path = &summaries[i].path;
+            if mapping {
+                // Its value and type mean nothing; every attribute but the
+                // descriptive ones defines the grid and must match.
+                let keys: std::collections::BTreeSet<&String> =
+                    a0.attrs.keys().chain(a.attrs.keys()).collect();
+                for key in keys {
+                    let (x, y) = (a.attrs.get(key), a0.attrs.get(key));
+                    if x == y {
+                        continue;
+                    }
+                    if DESCRIPTIVE_ATTRS.contains(&key.as_str()) {
+                        if attrs.remove(key).is_some() {
+                            dropped.push(key.clone());
+                        }
+                        continue;
+                    }
+                    let shown = |v: Option<&Value>| v.map_or("none".to_string(), Value::to_string);
+                    problems.file(
+                        path,
+                        format!(
+                            "{name}: {key} is {}, but {} in {} (a different grid)",
+                            shown(x),
+                            shown(y),
+                            path0.display()
+                        ),
+                    );
+                }
+                continue;
+            }
             if a.dims != a0.dims {
                 problems.file(
                     path,
