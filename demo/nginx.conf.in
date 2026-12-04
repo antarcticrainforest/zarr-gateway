@@ -136,6 +136,15 @@ http {
             proxy_pass http://zarr_gateway;
         }
 
+        # What files and patterns match, before joining them (POST only).
+        location = /api/patterns {
+            limit_except POST {
+                deny all;
+            }
+            rewrite ^ /api/patterns?token=@TOKEN@? break;
+            proxy_pass http://zarr_gateway;
+        }
+
         # The gateway's API description: the page and the document it
         # renders (the viewer itself comes from jsDelivr).
         location = /docs {

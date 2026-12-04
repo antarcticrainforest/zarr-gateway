@@ -75,6 +75,7 @@ and signed links open single files for anyone until they expire.",
         link_path,
         create_link,
         create_aggregate,
+        preview_patterns,
         aggregate_status,
         portal_page,
         healthz
@@ -476,6 +477,7 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         .route("/a/{token}/{profile}/{*path}", get(aggregate_path))
         .route("/api/links", post(create_link))
         .route("/api/aggregates", post(create_aggregate))
+        .route("/api/patterns", post(preview_patterns))
         .route("/api/aggregates/{id}", get(aggregate_status))
         .layer(cors)
         .layer(TraceLayer::new_for_http().make_span_with(RequestSpan))
@@ -1106,6 +1108,74 @@ fn default_concat_dim() -> String {
     "time".to_string()
 }
 
+/// Files and patterns to look at before joining them.
+#[derive(Deserialize, utoipa::ToSchema)]
+struct PreviewRequest {
+    /// As for `POST /api/aggregates`.
+    #[serde(default)]
+    files: Vec<String>,
+    /// As for `POST /api/aggregates`, `!` exclusions included.
+    #[serde(default)]
+    #[schema(example = json!(["/work/bb1234/day/*/v1/*.nc", "!/work/bb1234/day/clh/v1/*.nc"]))]
+    patterns: Vec<String>,
+}
+
+/// What a request's entries would join.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+struct Preview {
+    /// Files a join would read: all found, less those excluded.
+    files: usize,
+    /// The most this gateway joins (`aggregates.max_files`).
+    max_files: usize,
+    /// One per file, pattern and exclusion, in that order.
+    entries: Vec<EntryPreview>,
+}
+
+/// What a file, pattern or exclusion is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+enum EntryKind {
+    File,
+    Pattern,
+    Exclusion,
+}
+
+/// What one entry matches.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+struct EntryPreview {
+    /// As given.
+    entry: String,
+    kind: EntryKind,
+    /// Files it matches; for an exclusion, the files it removes.
+    files: usize,
+    /// Of a file's or pattern's files, those exclusions remove.
+    excluded: usize,
+    /// Why it would be refused, if it would.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    problems: Vec<FileProblem>,
+    /// For a pattern: its files by the name its first wildcard (or brace)
+    /// component matched, e.g. the variable in `.../day/*/v1/*.nc`; left
+    /// out when there are more than 100 names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    groups: Option<Vec<Group>>,
+    /// How many names there are, when more than 100.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    names: Option<usize>,
+}
+
+/// A pattern's files with one name at its first wildcard.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+struct Group {
+    #[schema(example = "clh")]
+    name: String,
+    files: usize,
+    /// Of these, removed by exclusions.
+    excluded: usize,
+    /// The exclusions that remove them, as given.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    excluded_by: Vec<String>,
+}
+
 /// Why a file or pattern was refused or cannot be joined.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 struct FileProblem {
@@ -1218,29 +1288,59 @@ fn reject((status, message, mut errors): Rejection) -> Response {
     (status, axum::Json(body)).into_response()
 }
 
+/// What one entry of a request found: a file, a pattern or an exclusion.
+struct Entry {
+    /// As given.
+    text: String,
+    kind: EntryKind,
+    /// The files it matched (canonical; for an exclusion, those it removes),
+    /// with, for a pattern, the name its first wildcard component matched.
+    matched: Vec<(PathBuf, Option<String>)>,
+    /// What is wrong with it: status, what it concerns, why.
+    problems: Vec<(StatusCode, String, String)>,
+}
+
+/// What a request's entries found, before anything is refused.
+struct Collected {
+    entries: Vec<Entry>,
+    /// Every file the files and patterns found, with the paths it was
+    /// found under.
+    found: std::collections::BTreeMap<PathBuf, Vec<PathBuf>>,
+    /// The files exclusions remove, with the entries (indexes) that do.
+    dropped: std::collections::BTreeMap<PathBuf, Vec<usize>>,
+}
+
+/// The index of the first path component of `pattern` with a wildcard or
+/// braces, as `Path::components` counts (the root is 0).
+fn first_wildcard(pattern: &str) -> Option<usize> {
+    Path::new(pattern).components().position(|c| {
+        c.as_os_str()
+            .to_string_lossy()
+            .contains(['*', '?', '[', '{'])
+    })
+}
+
 impl AppState {
-    /// The files a request names, sorted and canonical. Files must be data
-    /// files under the served directories; patterns are matched from a
-    /// served directory, and what they match outside one is skipped.
-    /// Braces expand to several patterns, and an entry starting with `!`
-    /// removes the files it matches from all the others, whatever the order.
-    fn expand(
+    /// Find what each entry of a request matches. Braces expand to several
+    /// patterns; an entry starting with `!` removes the files it matches
+    /// from all the others, whatever the order. Only a walk past
+    /// `most_walked` files stops early; every other problem is noted on
+    /// its entry.
+    fn collect(
         &self,
         files: &[String],
         patterns: &[String],
-        max: usize,
-    ) -> Result<Vec<PathBuf>, Rejection> {
-        let excluded = |s: &&String| s.starts_with('!');
-        let (excludes, files): (Vec<&String>, Vec<&String>) = files.iter().partition(excluded);
-        let (more, patterns): (Vec<&String>, Vec<&String>) = patterns.iter().partition(excluded);
-        // Each file found, canonical, with the paths it was found under: an
-        // exclusion may be written either way.
+        most_walked: usize,
+    ) -> Result<Collected, Rejection> {
+        let mut entries: Vec<Entry> = Vec::new();
         let mut found: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
-        let (mut forbidden, mut missing) = (Vec::new(), Vec::new());
-        let problem = |file: &str, reason: &str| FileProblem {
-            file: Some(file.to_string()),
-            reason: reason.to_string(),
+        let new = |text: &str, kind| Entry {
+            text: text.to_string(),
+            kind,
+            matched: Vec::new(),
+            problems: Vec::new(),
         };
+        let bad = StatusCode::BAD_REQUEST;
         let nothing = |pattern: &str, what: &str| {
             if patterns::looks_like_regex(pattern) {
                 format!("{what}; {}", patterns::SYNTAX)
@@ -1248,17 +1348,6 @@ impl AppState {
                 what.to_string()
             }
         };
-        let too_many = || {
-            (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!(
-                    "more than {max} files, the most this gateway joins (aggregates.max_files)"
-                ),
-                Vec::new(),
-            )
-        };
-        // Patterns may match more than `max` before exclusions take some away.
-        let most_walked = max.saturating_mul(10);
         let well_formed = |pattern: &str| {
             let path = Path::new(pattern);
             path.is_absolute()
@@ -1267,25 +1356,47 @@ impl AppState {
                     .components()
                     .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
         };
-        let malformed = "patterns must be absolute, without `..` or `**`";
-        for file in files {
-            match self.check_file(Path::new(file)) {
-                Ok(full) => found.entry(full).or_default().push(PathBuf::from(file)),
-                Err((StatusCode::FORBIDDEN, msg)) => forbidden.push(problem(file, &msg)),
-                Err((_, msg)) => missing.push(problem(file, &msg)),
-            }
-        }
+        let malformed = "patterns must be absolute, without `..` or `**`".to_string();
         let options = glob::MatchOptions {
             case_sensitive: true,
             require_literal_separator: true,
             require_literal_leading_dot: true,
         };
         let magic = |c: &Component| c.as_os_str().to_string_lossy().contains(['*', '?', '[']);
-        for pattern in patterns {
+        let excluded = |s: &&String| s.starts_with('!');
+
+        for file in files.iter().filter(|f| !excluded(f)) {
+            let mut entry = new(file, EntryKind::File);
+            match self.check_file(Path::new(file)) {
+                Ok(full) => {
+                    found
+                        .entry(full.clone())
+                        .or_default()
+                        .push(PathBuf::from(file));
+                    entry.matched.push((full, None));
+                }
+                Err((status, msg)) => {
+                    let status = if status == StatusCode::FORBIDDEN {
+                        status
+                    } else {
+                        bad
+                    };
+                    entry.problems.push((status, file.clone(), msg));
+                }
+            }
+            entries.push(entry);
+        }
+
+        for pattern in patterns.iter().filter(|p| !excluded(p)) {
+            let mut entry = new(pattern, EntryKind::Pattern);
+            let level = first_wildcard(pattern);
             let alternatives = match patterns::expand_braces(pattern) {
                 Ok(alternatives) => alternatives,
                 Err(e) => {
-                    missing.push(problem(pattern, &format!("bad pattern: {e}")));
+                    entry
+                        .problems
+                        .push((bad, pattern.clone(), format!("bad pattern: {e}")));
+                    entries.push(entry);
                     continue;
                 }
             };
@@ -1293,67 +1404,83 @@ impl AppState {
                 // Problems name the alternative, so it is clear which one.
                 let path = Path::new(alternative);
                 if !well_formed(alternative) {
-                    missing.push(problem(alternative, malformed));
+                    entry
+                        .problems
+                        .push((bad, alternative.clone(), malformed.clone()));
                     continue;
                 }
-                // Matching reads the directories from the first wildcard on, so
-                // the part before it must be served.
+                // Matching reads the directories from the first wildcard on,
+                // so the part before it must be served.
                 let fixed: PathBuf = path.components().take_while(|c| !magic(c)).collect();
                 let served = |p: &Path| self.roots.iter().any(|r| p.starts_with(&r.canonical));
                 if !self.lexically_inside(&fixed)
                     || fixed.canonicalize().is_ok_and(|full| !served(&full))
                 {
-                    forbidden.push(problem(alternative, "path is not under a served directory"));
+                    let why = "path is not under a served directory".to_string();
+                    entry
+                        .problems
+                        .push((StatusCode::FORBIDDEN, alternative.clone(), why));
                     continue;
                 }
-                let entries = match glob::glob_with(alternative, options) {
-                    Ok(entries) => entries,
+                let walk = match glob::glob_with(alternative, options) {
+                    Ok(walk) => walk,
                     Err(e) => {
-                        missing.push(problem(alternative, &format!("bad pattern: {}", e.msg)));
+                        let why = format!("bad pattern: {}", e.msg);
+                        entry.problems.push((bad, alternative.clone(), why));
                         continue;
                     }
                 };
                 let mut matched = 0usize;
-                for entry in entries.flatten() {
-                    if let Ok(full) = self.check_file(&entry) {
-                        matched += 1;
-                        found.entry(full).or_default().push(entry);
-                        if found.len() > most_walked {
-                            return Err((
-                                StatusCode::PAYLOAD_TOO_LARGE,
-                                format!(
-                                    "the patterns match more than {most_walked} files before \
-                                     exclusions (10 times aggregates.max_files)"
-                                ),
-                                Vec::new(),
-                            ));
-                        }
+                for hit in walk.flatten() {
+                    let Ok(full) = self.check_file(&hit) else {
+                        continue;
+                    };
+                    matched += 1;
+                    let name = level
+                        .and_then(|l| hit.components().nth(l))
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned());
+                    found.entry(full.clone()).or_default().push(hit);
+                    entry.matched.push((full, name));
+                    if found.len() > most_walked {
+                        return Err((
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            format!(
+                                "the patterns match more than {most_walked} files before \
+                                 exclusions (10 times aggregates.max_files)"
+                            ),
+                            Vec::new(),
+                        ));
                     }
                 }
                 if matched == 0 {
-                    missing.push(problem(
-                        alternative,
-                        &nothing(pattern, "no data files match"),
-                    ));
+                    let why = nothing(pattern, "no data files match");
+                    entry.problems.push((bad, alternative.clone(), why));
                 }
             }
+            entries.push(entry);
         }
+
         // Exclusions take away from everything found, each judged against
         // all of it, so their order does not matter.
-        let mut dropped = std::collections::BTreeSet::new();
-        for exclude in excludes.into_iter().chain(more) {
+        let mut dropped: std::collections::BTreeMap<PathBuf, Vec<usize>> = Default::default();
+        for exclude in files.iter().chain(patterns).filter(excluded) {
+            let index = entries.len();
+            let mut entry = new(exclude, EntryKind::Exclusion);
             let body = &exclude[1..];
             let alternatives = match patterns::expand_braces(body) {
                 Ok(alternatives) => alternatives,
                 Err(e) => {
-                    missing.push(problem(exclude, &format!("bad pattern: {e}")));
+                    entry
+                        .problems
+                        .push((bad, exclude.clone(), format!("bad pattern: {e}")));
+                    entries.push(entry);
                     continue;
                 }
             };
             for alternative in alternatives {
                 let shown = format!("!{alternative}");
                 if !well_formed(&alternative) {
-                    missing.push(problem(&shown, malformed));
+                    entry.problems.push((bad, shown, malformed.clone()));
                     continue;
                 }
                 // As written, and with its fixed start resolved, so that an
@@ -1378,23 +1505,64 @@ impl AppState {
                 let compiled = match compiled {
                     Ok(compiled) => compiled,
                     Err(e) => {
-                        missing.push(problem(&shown, &format!("bad pattern: {}", e.msg)));
+                        entry
+                            .problems
+                            .push((bad, shown, format!("bad pattern: {}", e.msg)));
                         continue;
                     }
                 };
-                let hits = |(full, spellings): &(&PathBuf, &Vec<PathBuf>)| {
-                    compiled.iter().any(|p| {
+                let mut any = false;
+                for (full, spellings) in &found {
+                    let hit = compiled.iter().any(|p| {
                         p.matches_path_with(full, options)
                             || spellings.iter().any(|s| p.matches_path_with(s, options))
-                    })
-                };
-                let mut any = false;
-                for (full, _) in found.iter().filter(hits) {
-                    any = true;
-                    dropped.insert(full.clone());
+                    });
+                    if hit {
+                        any = true;
+                        let by = dropped.entry(full.clone()).or_default();
+                        if !by.contains(&index) {
+                            by.push(index);
+                            entry.matched.push((full.clone(), None));
+                        }
+                    }
                 }
                 if !any {
-                    missing.push(problem(&shown, &nothing(body, "excludes no file")));
+                    entry
+                        .problems
+                        .push((bad, shown, nothing(body, "excludes no file")));
+                }
+            }
+            entries.push(entry);
+        }
+        Ok(Collected {
+            entries,
+            found,
+            dropped,
+        })
+    }
+
+    /// The files a request names, sorted and canonical, or why it is
+    /// refused. Files must be data files under the served directories;
+    /// patterns are matched from a served directory, and what they match
+    /// outside one is skipped.
+    fn expand(
+        &self,
+        files: &[String],
+        patterns: &[String],
+        max: usize,
+    ) -> Result<Vec<PathBuf>, Rejection> {
+        let collected = self.collect(files, patterns, max.saturating_mul(10))?;
+        let (mut forbidden, mut missing) = (Vec::new(), Vec::new());
+        for entry in &collected.entries {
+            for (status, what, why) in &entry.problems {
+                let problem = FileProblem {
+                    file: Some(what.clone()),
+                    reason: why.clone(),
+                };
+                if *status == StatusCode::FORBIDDEN {
+                    forbidden.push(problem);
+                } else {
+                    missing.push(problem);
                 }
             }
         }
@@ -1412,28 +1580,118 @@ impl AppState {
                 missing,
             ));
         }
-        let excluded_some = !dropped.is_empty();
-        found.retain(|full, _| !dropped.contains(full));
-        if found.is_empty() && excluded_some {
+        let dropped = &collected.dropped;
+        let left: Vec<PathBuf> = collected
+            .found
+            .into_keys()
+            .filter(|f| !dropped.contains_key(f))
+            .collect();
+        if left.is_empty() && !dropped.is_empty() {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "the exclusions (`!`) leave no file".into(),
                 Vec::new(),
             ));
         }
-        if found.len() > max {
-            return Err(too_many());
+        if left.len() > max {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "more than {max} files, the most this gateway joins (aggregates.max_files)"
+                ),
+                Vec::new(),
+            ));
         }
-        if found.is_empty() {
+        if left.is_empty() {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "give files or patterns".into(),
                 Vec::new(),
             ));
         }
-        Ok(found.into_keys().collect())
+        Ok(left)
+    }
+
+    /// What a request's entries match, without joining anything: per entry
+    /// its count and problems, and for a pattern its files by the name its
+    /// first wildcard matched.
+    fn preview(
+        &self,
+        files: &[String],
+        patterns: &[String],
+        max: usize,
+    ) -> Result<Preview, Rejection> {
+        let collected = self.collect(files, patterns, max.saturating_mul(10))?;
+        let dropped = &collected.dropped;
+        let entries = collected
+            .entries
+            .iter()
+            .map(|entry| {
+                let excluded = match entry.kind {
+                    EntryKind::Exclusion => entry.matched.len(),
+                    _ => entry
+                        .matched
+                        .iter()
+                        .filter(|(f, _)| dropped.contains_key(f))
+                        .count(),
+                };
+                let mut groups: std::collections::BTreeMap<&str, Group> = Default::default();
+                if entry.kind == EntryKind::Pattern {
+                    for (full, name) in &entry.matched {
+                        let Some(name) = name else { continue };
+                        let group = groups.entry(name).or_insert_with(|| Group {
+                            name: name.clone(),
+                            files: 0,
+                            excluded: 0,
+                            excluded_by: Vec::new(),
+                        });
+                        group.files += 1;
+                        if let Some(by) = dropped.get(full) {
+                            group.excluded += 1;
+                            for &i in by {
+                                let text = &collected.entries[i].text;
+                                if !group.excluded_by.contains(text) {
+                                    group.excluded_by.push(text.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                let names = groups.len();
+                EntryPreview {
+                    entry: entry.text.clone(),
+                    kind: entry.kind,
+                    files: entry.matched.len(),
+                    excluded,
+                    problems: entry
+                        .problems
+                        .iter()
+                        .map(|(_, what, why)| FileProblem {
+                            file: Some(what.clone()),
+                            reason: why.clone(),
+                        })
+                        .collect(),
+                    groups: (names > 0 && names <= MOST_GROUPS)
+                        .then(|| groups.into_values().collect()),
+                    names: (names > MOST_GROUPS).then_some(names),
+                }
+            })
+            .collect();
+        let files = collected
+            .found
+            .keys()
+            .filter(|f| !dropped.contains_key(*f))
+            .count();
+        Ok(Preview {
+            files,
+            max_files: max,
+            entries,
+        })
     }
 }
+
+/// Most names a preview lists per pattern.
+const MOST_GROUPS: usize = 100;
 
 /// Join files into one store.
 ///
@@ -1512,6 +1770,48 @@ async fn create_aggregate(
         response.headers_mut().insert(header::LOCATION, location);
     }
     response
+}
+
+/// See what files and patterns match, before joining them.
+///
+/// Expands the patterns and exclusions as `POST /api/aggregates` would, and
+/// answers with what each matches instead of refusing: counts, problems,
+/// and for each pattern its files by the name its first wildcard matched
+/// (in `.../day/*/v1/*.nc`, the variables), with how many of them
+/// exclusions remove and which. Reads directories only, no file.
+#[utoipa::path(
+    post,
+    path = "/api/patterns",
+    tag = "aggregates",
+    params(("token" = String, Query, description = "Access token; `-` when started with `--no-token`")),
+    request_body = PreviewRequest,
+    responses(
+        (status = 200, description = "What each entry matches", body = Preview),
+        (status = 401, description = "Missing or wrong token"),
+        (status = 413, description = "The patterns match more than 10 times `aggregates.max_files`"),
+        (status = 501, description = "Aggregates are off"),
+    )
+)]
+async fn preview_patterns(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    axum::Json(request): axum::Json<PreviewRequest>,
+) -> Response {
+    if !state.token_ok(query.get("token").map(String::as_str)) {
+        return unauthorized();
+    }
+    let Some(aggregates) = state.aggregates.clone() else {
+        return aggregates_off();
+    };
+    let max = aggregates.settings.max_files;
+    let result =
+        tokio::task::spawn_blocking(move || state.preview(&request.files, &request.patterns, max))
+            .await;
+    match result {
+        Ok(Ok(preview)) => axum::Json(preview).into_response(),
+        Ok(Err(rejection)) => reject(rejection),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 /// How joining files is going.
@@ -2056,6 +2356,70 @@ mod tests {
         // Exclusions are checked like patterns.
         let (_, _, why) = refused(&[], &[all.clone(), "!day/clh/*.nc".to_string()]);
         assert!(why.contains("must be absolute"), "{why}");
+    }
+
+    #[test]
+    fn previews_name_what_each_entry_matches() {
+        let (_dir, state, root) = cmor_tree();
+        let all = format!("{root}/day/*/v1/*.nc");
+        let no_clh = format!("!{root}/day/clh/v1/*.nc");
+        let typo = format!("!{root}/day/tas/*/*.nc");
+        let preview = state
+            .preview(&[], &[all.clone(), no_clh.clone(), typo.clone()], 100)
+            .unwrap();
+        assert_eq!((preview.files, preview.max_files), (2, 100));
+        let [pattern, exclusion, nothing] = &preview.entries[..] else {
+            panic!("{preview:?}")
+        };
+        assert_eq!(
+            (pattern.entry.as_str(), pattern.kind),
+            (all.as_str(), EntryKind::Pattern)
+        );
+        assert_eq!((pattern.files, pattern.excluded), (4, 2));
+        let groups = pattern.groups.as_ref().unwrap();
+        let shown: Vec<(&str, usize, usize)> = groups
+            .iter()
+            .map(|g| (g.name.as_str(), g.files, g.excluded))
+            .collect();
+        assert_eq!(shown, [("clh", 2, 2), ("cll", 1, 0), ("clt", 1, 0)]);
+        assert_eq!(groups[0].excluded_by, std::slice::from_ref(&no_clh));
+        assert_eq!(
+            (exclusion.kind, exclusion.files, exclusion.problems.len()),
+            (EntryKind::Exclusion, 2, 0)
+        );
+        assert_eq!(nothing.problems[0].reason, "excludes no file");
+
+        // Braces group by their alternatives; a file has no groups.
+        let file = format!("{root}/day/cll/v1/cll_2020.nc");
+        let preview = state
+            .preview(
+                std::slice::from_ref(&file),
+                &[format!("{root}/day/{{clh,clt}}/v1/*.nc")],
+                100,
+            )
+            .unwrap();
+        assert_eq!(preview.files, 4);
+        assert_eq!(preview.entries[0].kind, EntryKind::File);
+        assert!(preview.entries[0].groups.is_none());
+        let names: Vec<&str> = preview.entries[1]
+            .groups
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(names, ["clh", "clt"]);
+
+        // Problems are listed, not refused.
+        let preview = state
+            .preview(&[], &[format!("{root}/day/^clh/v1/*.nc")], 100)
+            .unwrap();
+        assert_eq!(preview.files, 0);
+        assert!(
+            preview.entries[0].problems[0]
+                .reason
+                .contains("not regular expressions")
+        );
     }
 
     #[test]

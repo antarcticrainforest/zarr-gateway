@@ -83,7 +83,11 @@ prepare the files to show as bookmarks.
 **Add** puts the path into a list instead, to join several files into one
 store. Add files one by one, or patterns (`/work/bb1234/era5/*/r1i1p1/*_202[0-4]*.nc`;
 Enter adds a pattern, as it cannot be inspected on its own), or paste
-several lines at once. Pick the dimension to join along (the first file's
+several lines at once. Each entry shows how many files it matches, and a
+pattern lists what its first `*` matched (with `.../day/*/v1/*.nc`, the
+variables): click a name to leave it out, click again to put it back.
+**Exclude** leaves out whatever the field matches, e.g. some years of one
+variable. Pick the dimension to join along (the first file's
 dimensions are suggested) and press **Join files**: the page shows how
 many headers the gateway has read. If the files do not fit together, a
 table lists every problem with its file; otherwise you get the same card
@@ -121,7 +125,8 @@ under a public name, the hosted gridlook works as well.
 ## Security, as far as a demo goes
 
 - The gateway listens on loopback and gets a fresh random token per start.
-  Only nginx knows it: it adds the token to `POST /api/links` and does not
+  Only nginx knows it: it adds the token to `POST /api/links`,
+  `/api/aggregates` and `POST /api/patterns`, and does not
   proxy `/z/{token}/...` at all. Through nginx, only files under public
   prefixes and signed links can be read.
 - Anyone who reaches nginx can create links to every file under the served

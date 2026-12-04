@@ -242,6 +242,24 @@ main {
 .joining li button.copy { font-size: 0.8rem; }
 .joining li button.copy:hover { color: var(--accent-strong); }
 .joining li button.remove:hover { color: var(--bad); }
+.joining li { flex-wrap: wrap; }
+.joining li .count { color: var(--muted); font-size: 0.78rem; white-space: nowrap; }
+.joining li.excluded code { color: var(--muted); }
+.joining li.excluded small { color: var(--bad); }
+.joining li .row-problem { flex-basis: 100%; margin: 0; color: var(--bad); font-size: 0.8rem; }
+.joining .chips { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 0.35rem; margin: 0.1rem 0; }
+.joining .chips button {
+  padding: 0.1rem 0.5rem;
+  font: 0.78rem var(--mono);
+  line-height: 1.5;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.joining .chips button:hover { color: var(--text); border-color: var(--accent); }
+.joining .chips button.off { color: var(--muted); text-decoration: line-through; border-style: dashed; }
+.joining .chips button.partial { border-style: dashed; }
 .join-row { display: flex; align-items: center; flex-wrap: wrap; gap: 0.6rem; margin-top: 0.8rem; }
 .join-row label {
   margin-left: auto;

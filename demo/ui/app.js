@@ -277,8 +277,13 @@ function renderItems() {
   const patterns = items.filter(isPattern).length - exclusions;
   const files = items.length - patterns - exclusions;
   const joined = [files && plural(files, "file"), patterns && plural(patterns, "pattern")].filter(Boolean).join(" and ");
+  let total = "";
+  if (previewed) {
+    total = ` · ${plural(previewed.files, "file")}`;
+    if (previewed.files > previewed.max_files) total += `, more than the ${previewed.max_files} this gateway joins`;
+  }
   $("join-count").textContent =
-    `To join: ${joined || "nothing yet"}` + (exclusions ? `, minus ${plural(exclusions, "exclusion")}` : "");
+    `To join: ${joined || "nothing yet"}` + (exclusions ? `, minus ${plural(exclusions, "exclusion")}` : "") + total;
   $("join-list").replaceChildren(
     ...items.map((item) => {
       const row = document.createElement("li");
@@ -301,8 +306,11 @@ function renderItems() {
         path.append(part);
       }
       row.append(path);
+      row.classList.toggle("excluded", isExclusion(item));
       const kind = isExclusion(item) ? "excluded" : isPattern(item) ? "pattern" : "";
       if (kind) row.append(Object.assign(document.createElement("small"), { textContent: kind }));
+      const seen = preview.get(item);
+      if (seen) row.append(Object.assign(document.createElement("span"), { className: "count", textContent: countOf(seen) }));
       // Copy, e.g. to paste into the field above and change a little.
       const copier = Object.assign(document.createElement("button"), {
         type: "button",
@@ -313,11 +321,102 @@ function renderItems() {
       copier.setAttribute("aria-label", `Copy ${item}`);
       copier.addEventListener("click", () => copy(item, copier));
       row.append(copier, remove);
+      if (seen?.problems?.length) {
+        const why = seen.problems.map((p) => (p.file === item ? p.reason : `${p.file}: ${p.reason}`));
+        row.append(Object.assign(document.createElement("p"), { className: "row-problem", textContent: why.join("; ") }));
+      }
+      if (seen?.groups) row.append(chips(item, seen.groups));
       return row;
     }),
   );
   $("joining").hidden = !items.length;
   suggestDims();
+  askPreview();
+}
+
+// What the entries match, from the gateway (api/patterns), by entry: counts,
+// problems, and per pattern its files by the name its first * matched.
+let preview = new Map();
+let previewed = null;
+let previewAsked = "";
+let previewTimer = 0;
+function askPreview() {
+  const body = JSON.stringify({ files: items.filter((l) => !isPattern(l)), patterns: items.filter(isPattern) });
+  if (body === previewAsked) return;
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(async () => {
+    previewAsked = body;
+    let answer = null;
+    if (items.length) {
+      try {
+        const response = await fetch(local("api/patterns"), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body,
+        });
+        if (response.ok) answer = await response.json();
+      } catch {
+        // No counts then; joining still says what is wrong.
+      }
+    }
+    if (body !== previewAsked) return;
+    preview = new Map((answer?.entries ?? []).map((e) => [e.entry, e]));
+    previewed = answer;
+    renderItems();
+  }, 300);
+}
+
+function countOf(seen) {
+  if (seen.kind === "exclusion") return `−${plural(seen.files, "file")}`;
+  if (seen.excluded) return `${seen.files - seen.excluded} of ${plural(seen.files, "file")}`;
+  return plural(seen.files, "file");
+}
+
+// The exclusion that leaves out one name a pattern's first * matched:
+// the pattern with that component replaced by the name.
+function exclusionFor(pattern, name) {
+  const parts = pattern.split("/");
+  const level = parts.findIndex((p) => /[*?[{]/.test(p));
+  if (level < 0) return null;
+  parts[level] = name.replace(/[[*?]/g, (c) => `[${c}]`);
+  return "!" + parts.join("/");
+}
+
+// A pattern's names as buttons: click one to leave it out, again to put it back.
+function chips(pattern, groups) {
+  const box = Object.assign(document.createElement("div"), { className: "chips" });
+  for (const group of groups) {
+    const kept = group.files - group.excluded;
+    const chip = Object.assign(document.createElement("button"), {
+      type: "button",
+      textContent: `${group.name} ${group.excluded && kept ? `${kept}/${group.files}` : group.files}`,
+    });
+    if (group.excluded === group.files) chip.classList.add("off");
+    else if (group.excluded) chip.classList.add("partial");
+    chip.title = !group.excluded
+      ? `Leave out ${group.name} (${plural(group.files, "file")})`
+      : `Left out by ${group.excluded_by.join(", ")}`;
+    chip.addEventListener("click", () => toggle(pattern, group));
+    box.append(chip);
+  }
+  return box;
+}
+
+function toggle(pattern, group) {
+  const exclusion = exclusionFor(pattern, group.name);
+  if (!exclusion) return;
+  if (!group.excluded) {
+    if (!items.includes(exclusion)) items.push(exclusion);
+  } else if (group.excluded === group.files && group.excluded_by.length === 1 && group.excluded_by[0] === exclusion) {
+    items = items.filter((i) => i !== exclusion);
+  } else {
+    const which = group.excluded_by.join(", ");
+    status(`${group.excluded} of ${plural(group.files, "file")} of ${group.name} are left out by ${which}; remove ${group.excluded_by.length > 1 ? "those entries" : "that entry"} to put them back.`);
+    return;
+  }
+  status("");
+  renderItems();
+  remember();
 }
 
 // Add what the field holds (one or more lines); false if it was not added.
@@ -486,6 +585,10 @@ $("open").addEventListener("submit", (event) => {
 });
 $("add").addEventListener("click", () => {
   if (!add($("path").value)) $("path").focus();
+});
+$("exclude").addEventListener("click", () => {
+  const lines = $("path").value.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (!add(lines.map((l) => (isExclusion(l) ? l : `!${l}`)).join("\n"))) $("path").focus();
 });
 $("path").addEventListener("input", updateField);
 // With Inspect off, the browser no longer submits on Enter: add directly.

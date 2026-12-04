@@ -118,6 +118,11 @@ GET /z/{token}/{profile}/{path}.zarr/{key}
 GET /s/{link}/{profile}/{name}.zarr/{key}
                                        the same through a signed link, no token
 POST /api/links?token=…                create a signed link
+POST /api/aggregates?token=…           join files into one store (see Aggregates)
+GET /api/aggregates/{id}?token=…       how joining is going
+POST /api/patterns?token=…             what files and patterns match, before joining
+GET /a/{token}/{profile}/{id}.zarr/{key}
+                                       Zarr v2 keys of a joined store
 GET /healthz
 GET /openapi.json                      this API as OpenAPI 3.1 (also: zarr-gateway openapi)
 GET /docs                              the same, rendered (viewer loaded from jsDelivr)
@@ -197,7 +202,11 @@ are all public need no token (`/a/-/...`).
   `.../day/*/v20221231/*.nc` with `!.../day/clh/*/*.nc`. A pattern that
   matches nothing, or an exclusion that excludes nothing, is refused
   (`400`), naming it; one written as a regular expression (`^clh`,
-  `(tas|pr)`) gets a hint. The answer comes at once (`201`, `Location` is the
+  `(tas|pr)`) gets a hint. `POST /api/patterns` with the same `files`
+  and `patterns` answers what each entry would match, without joining:
+  counts, problems, and per pattern its files by the name its first
+  wildcard matched (`.../day/*/v1/*.nc` gives one group per variable),
+  with what exclusions take away. The answer comes at once (`201`, `Location` is the
   status URL); the files are read in the background. The same files always
   give the same id: asking again returns the stored aggregate, or builds it
   anew if a file changed.

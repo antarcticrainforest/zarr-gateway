@@ -201,6 +201,25 @@ def test_braces_and_exclusions(site):
     assert status == 400 and "not regular expressions" in answer["errors"][0]["reason"], answer
 
 
+def test_preview_before_joining(site):
+    url, data, _ = site
+    levels = data / "levels"
+    pattern, minus = f"{levels}/*/*.nc", f"!{levels}/sfcWind/*.nc"
+    status, _, answer = call(f"{url}/api/patterns", {"patterns": [pattern, minus]})
+    assert status == 200, answer
+    assert answer["files"] == 6 and answer["max_files"] == MAX_FILES
+    seen = {e["entry"]: e for e in answer["entries"]}
+    assert (seen[pattern]["files"], seen[pattern]["excluded"]) == (9, 3)
+    groups = {g["name"]: (g["files"], g["excluded"]) for g in seen[pattern]["groups"]}
+    assert groups == {"hurs": (3, 0), "sfcWind": (3, 3), "tas": (3, 0)}
+    assert seen[minus]["kind"] == "exclusion" and seen[minus]["files"] == 3
+    # Nothing is built, and problems are answered, not refused.
+    status, _, answer = call(f"{url}/api/patterns", {"patterns": [f"{levels}/^tas/*.nc"]})
+    assert status == 200 and "not regular expressions" in answer["entries"][0]["problems"][0]["reason"]
+    status, _, _ = call(f"{url}/api/patterns", {"patterns": [pattern]}, token="wrong")
+    assert status == 401
+
+
 def test_requests_are_checked(site):
     url, data, base = site
     post = lambda body: call(f"{url}/api/aggregates", body)

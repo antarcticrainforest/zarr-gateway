@@ -58,11 +58,16 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
         Add
       </button>
+      <button type="button" class="ghost add" id="exclude" title="Leave out the files this path or pattern matches">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/></svg>
+        Exclude
+      </button>
     </div>
     <p class="hint">Inspect one file, or add several to join them into one store.
       Patterns work too, as in a shell: <code>*</code>, <code>?</code> and <code>[…]</code> match
-      within one directory, <code>{tas,pr}</code> gives alternatives, and a pattern starting with
-      <code>!</code> leaves out what it matches.</p>
+      within one directory and <code>{tas,pr}</code> gives alternatives. A pattern lists what its
+      first <code>*</code> matched: click a name to leave it out, or leave out anything with
+      <b>Exclude</b>.</p>
   </form>
 
   <div class="dirs" id="dirs" hidden></div>
